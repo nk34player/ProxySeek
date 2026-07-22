@@ -11,6 +11,12 @@ from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from proxyseek.config import get_settings
+from proxyseek.exceptions import (
+    AccountSuspendedError,
+    AuthenticationError,
+    DeepSeekError,
+    RateLimitError,
+)
 from proxyseek.server.dependencies import get_session_manager
 from proxyseek.server.openai_compat.protocol import (
     MODEL_ALIAS_MAP,
@@ -90,6 +96,29 @@ def create_response(
                 headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
             )
         return response
+    except AccountSuspendedError as error:
+        logger.warning("Account suspended: %s", error)
+        reply = str(error)
+        response, item = build_responses_payload(
+            reply,
+            raw_model,
+            estimate_tokens(prompt),
+            estimate_tokens(reply),
+            body.get("tools"),
+        )
+        if body.get("stream") is True:
+            return StreamingResponse(
+                iter(responses_sse_chunks(response, item)),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+            )
+        return response
+    except DeepSeekError as error:
+        logger.warning("Codex Responses request failed: %s", error)
+        status_code = 401 if isinstance(error, AuthenticationError) else 400
+        if isinstance(error, RateLimitError):
+            status_code = 429
+        return JSONResponse(status_code=status_code, content=protocol_error_body(error))
     except Exception as error:
         logger.exception("Codex Responses request failed")
         return JSONResponse(status_code=500, content=protocol_error_body(error))
@@ -105,6 +134,10 @@ def compact_response(
         metadata = body.get("client_metadata")
         turn_key = metadata.get("turn_id") if isinstance(metadata, dict) else None
         return compact_responses_payload(reply, turn_key if isinstance(turn_key, str) else None)
+    except DeepSeekError as error:
+        logger.warning("Codex compaction request failed: %s", error)
+        status_code = 403 if isinstance(error, AccountSuspendedError) else 400
+        return JSONResponse(status_code=status_code, content=protocol_error_body(error))
     except Exception as error:
         logger.exception("Codex compaction request failed")
         return JSONResponse(status_code=500, content=protocol_error_body(error))
