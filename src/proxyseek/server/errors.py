@@ -20,6 +20,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from proxyseek.exceptions import (
+    AccountSuspendedError,
     APIError,
     AuthenticationError,
     CloudflareError,
@@ -37,6 +38,11 @@ def _json_error(status_code: int, detail: str) -> JSONResponse:
 async def _handle_authentication_error(request: Request, exc: AuthenticationError) -> JSONResponse:
     logger.warning("AuthenticationError: %s", exc)
     return _json_error(401, str(exc))
+
+
+async def _handle_account_suspended_error(request: Request, exc: AccountSuspendedError) -> JSONResponse:
+    logger.warning("AccountSuspendedError: %s", exc)
+    return _json_error(403, str(exc))
 
 
 async def _handle_rate_limit_error(request: Request, exc: RateLimitError) -> JSONResponse:
@@ -90,6 +96,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     if/elif chain for readability.
     """
     app.add_exception_handler(AuthenticationError, _handle_authentication_error)
+    app.add_exception_handler(AccountSuspendedError, _handle_account_suspended_error)
     app.add_exception_handler(RateLimitError, _handle_rate_limit_error)
     app.add_exception_handler(CloudflareError, _handle_cloudflare_error)
     app.add_exception_handler(NetworkError, _handle_network_error)

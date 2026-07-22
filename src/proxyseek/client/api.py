@@ -22,6 +22,7 @@ from proxyseek.client.transport import (
     Transport,
 )
 from proxyseek.exceptions import (
+    AccountSuspendedError,
     APIError,
     AuthenticationError,
     NetworkError,
@@ -238,19 +239,29 @@ class DeepSeekAPI:
                 error_text = next(response.iter_lines(), b"").decode("utf-8", "ignore")
                 if response.status_code == 401:
                     raise AuthenticationError("Invalid or expired authentication token")
+                is_suspended = response.status_code == 403 or any(
+                    k in error_text.lower() for k in ("suspended", "banned", "deactivated")
+                )
+                if is_suspended:
+                    raise AccountSuspendedError("Account has been suspended or banned by DeepSeek")
                 if response.status_code == 429:
                     raise RateLimitError("API rate limit exceeded")
                 raise APIError(f"API request failed: {error_text}", response.status_code)
 
             state: dict[str, Any] = {}
+            chunk_count = 0
             for line in response.iter_lines():
                 if not line:
                     continue
                 for parsed in parse_sse_line(line, state):
                     if parsed:
+                        chunk_count += 1
                         yield parsed
                         if parsed.get("finish_reason") == "stop":
                             return
+
+            if chunk_count == 0:
+                raise APIError("Received empty response body with no completion data from DeepSeek")
 
         except requests.exceptions.RequestException as e:
             raise NetworkError(f"Network error occurred during streaming: {e}") from e

@@ -22,6 +22,7 @@ from typing import Any
 from curl_cffi import requests
 
 from proxyseek.exceptions import (
+    AccountSuspendedError,
     APIError,
     AuthenticationError,
     CloudflareError,
@@ -246,7 +247,7 @@ class Transport:
                     raise NetworkError(f"Network error occurred: {e}") from e
                 time.sleep(1)
                 continue
-            except (AuthenticationError, RateLimitError, APIError, CloudflareError):
+            except (AuthenticationError, RateLimitError, AccountSuspendedError, APIError, CloudflareError):
                 # Already a typed, actionable error - propagate as-is
                 # instead of falling through to the generic failure below.
                 raise
@@ -262,6 +263,11 @@ class Transport:
     def raise_for_status(response: Any) -> None:
         if response.status_code == 401:
             raise AuthenticationError("Invalid or expired authentication token")
+        is_suspended = response.status_code == 403 or any(
+            k in response.text.lower() for k in ("account suspended", "banned", "deactivated")
+        )
+        if is_suspended:
+            raise AccountSuspendedError("Account has been suspended or banned by DeepSeek")
         if response.status_code == 429:
             raise RateLimitError("API rate limit exceeded")
         if response.status_code >= 500:
