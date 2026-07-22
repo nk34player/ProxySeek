@@ -108,7 +108,18 @@ class Transport:
         try:
             with open(self.cookies_path, encoding="utf-8") as f:
                 cookie_data = json.load(f)
+            if cookie_data.get("suspended") is True:
+                reason = (
+                    cookie_data.get("suspension_reason")
+                    or "Account suspended due to user policy violation"
+                )
+                raise AccountSuspendedError(
+                    f"⚠️ DeepSeek Account Notice: The logged-in account is suspended ({reason}). "
+                    "Please log in with an active account using Option 4 in main.py."
+                )
             return cookie_data.get("cookies", {})
+        except AccountSuspendedError:
+            raise
         except (FileNotFoundError, json.JSONDecodeError) as e:
             logger.warning("Could not load cookies from %s: %s", self.cookies_path, e)
             return {}

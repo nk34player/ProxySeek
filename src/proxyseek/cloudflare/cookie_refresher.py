@@ -42,12 +42,20 @@ from proxyseek.config import get_settings
 logger = logging.getLogger(__name__)
 
 
-def _save_cookies(cookies: dict, user_agent: str) -> None:
+def _save_cookies(
+    cookies: dict, user_agent: str, suspended: bool = False, suspension_reason: str = ""
+) -> None:
     settings = get_settings()
     settings.cookies_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "cookies": cookies,
+        "user_agent": user_agent,
+        "suspended": suspended,
+        "suspension_reason": suspension_reason,
+    }
     with open(settings.cookies_path, "w", encoding="utf-8") as f:
-        json.dump({"cookies": cookies, "user_agent": user_agent}, f, indent=2, ensure_ascii=False)
-    logger.info("Cookies saved to %s", settings.cookies_path)
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    logger.info("Cookies saved to %s (suspended=%s)", settings.cookies_path, suspended)
 
 
 def _fetch_cookies_from_bypass_server(server_url: str, max_retries: int = 5) -> dict | None:
@@ -112,6 +120,29 @@ async def _refresh_via_manual_login_async() -> None:
         input, "Press Enter after logging in to chat.deepseek.com in the browser window..."
     )
 
+    body_text = await page.evaluate("document.body ? document.body.innerText : ''")
+    is_suspended = False
+    suspension_reason = ""
+
+    if isinstance(body_text, str) and any(
+        k in body_text.lower() for k in ("suspended", "violation of user policies", "account locked")
+    ):
+        is_suspended = True
+        notice = await page.evaluate(
+            "Array.from(document.querySelectorAll('div,p,span'))"
+            ".map(e => e.innerText)"
+            ".find(t => t && (t.includes('account has been suspended') || "
+            "t.includes('violation of user policies'))) || ''"
+        )
+        suspension_reason = (
+            notice.strip()
+            if isinstance(notice, str) and notice
+            else "Account suspended due to user policy violation"
+        )
+        print("\033[91m\n[!] NOTICE: This DeepSeek account is SUSPENDED!\033[0m")
+        if suspension_reason:
+            print(f"\033[93m    Details: {suspension_reason}\033[0m")
+
     raw_cookies = await browser.cookies.get_all(requests_cookie_format=False)
     cookies_dict = {c.name: c.value for c in raw_cookies}
 
@@ -126,8 +157,11 @@ async def _refresh_via_manual_login_async() -> None:
     user_agent = await page.evaluate("navigator.userAgent")
     browser.stop()
 
-    _save_cookies(cookies_dict, user_agent)
-    print(f"Cookies saved. Keys: {list(cookies_dict.keys())}")
+    _save_cookies(cookies_dict, user_agent, suspended=is_suspended, suspension_reason=suspension_reason)
+    if is_suspended:
+        print("\033[91mCookies saved but account is flagged as SUSPENDED.\033[0m")
+    else:
+        print(f"Cookies saved. Keys: {list(cookies_dict.keys())}")
 
 
 def refresh_via_manual_login() -> None:
