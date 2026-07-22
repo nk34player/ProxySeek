@@ -43,7 +43,10 @@ def parse_sse_line(line: bytes, state: dict[str, Any]) -> Generator[dict[str, An
         msg_str = str(msg) or f"Error code {code}"
         lower_msg = msg_str.lower()
         if any(w in lower_msg for w in keywords):
-            raise AccountSuspendedError(f"Account has been suspended by DeepSeek: {msg_str}")
+            raise AccountSuspendedError(
+                f"⚠️ DeepSeek Account Notice: The current account appears to be suspended "
+                f"or restricted ({msg_str}). Please log in with an active account using Option 4 in main.py."
+            )
         if any(w in lower_msg for w in ("unauthorized", "login required", "token expired", "invalid token")):
             raise AuthenticationError(f"Authentication failed: {msg_str}")
         raise APIError(f"DeepSeek API error ({code}): {msg_str}")

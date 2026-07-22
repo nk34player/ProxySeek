@@ -243,8 +243,9 @@ class DeepSeekAPI:
                     k in error_text.lower() for k in ("suspended", "banned", "deactivated")
                 ):
                     raise AccountSuspendedError(
-                        "Received empty response body with no completion data "
-                        "from DeepSeek, this specific account is suspended"
+                        "⚠️ DeepSeek Account Notice: The current account appears to be "
+                        "suspended or restricted (empty response received). Please log in "
+                        "with an active account using Option 4 in main.py."
                     )
                 if response.status_code == 429:
                     raise RateLimitError("API rate limit exceeded")
@@ -264,8 +265,9 @@ class DeepSeekAPI:
 
             if chunk_count == 0:
                 raise AccountSuspendedError(
-                    "Received empty response body with no completion data "
-                    "from DeepSeek, this specific account is suspended"
+                    "⚠️ DeepSeek Account Notice: The current account appears to be "
+                    "suspended or restricted (empty response received). Please log in "
+                    "with an active account using Option 4 in main.py."
                 )
 
         except requests.exceptions.RequestException as e:
