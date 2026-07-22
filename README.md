@@ -142,6 +142,12 @@ src/proxyseek/
 
 ---
 
+## Credits & Acknowledgments
+
+ProxySeek is inspired by and incorporates code architecture from [deepseek-for-free](https://github.com/redeflesq/deepseek-for-free) by [redeflesq](https://github.com/redeflesq). For full details and open-source attributions, see [CREDITS.md](CREDITS.md).
+
+---
+
 ## License
 
 MIT License.
