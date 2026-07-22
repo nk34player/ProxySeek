@@ -111,42 +111,79 @@ def refresh_via_bypass_server() -> bool:
 async def _refresh_via_manual_login_async() -> None:
     import nodriver as uc
 
+    for logger_name in (
+        "nodriver",
+        "uc",
+        "asyncio",
+        "websockets",
+        "nodriver.core.browser",
+        "nodriver.core.util",
+    ):
+        logging.getLogger(logger_name).setLevel(logging.ERROR)
+
+    print("\033[96m[*] Opening browser to chat.deepseek.com...\033[0m")
+    print("\033[93m[*] Auto-detecting login status (no need to press Enter)...\033[0m\n")
+
     browser = await uc.start(
         browser_executable_path=r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
         headless=False,
+        browser_args=[
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-component-update",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-translate",
+        ],
     )
     page = await browser.get("https://chat.deepseek.com")
-    await asyncio.to_thread(
-        input, "Press Enter after logging in to chat.deepseek.com in the browser window..."
-    )
 
-    body_text = await page.evaluate("document.body ? document.body.innerText : ''")
+    user_token_raw = None
+    body_text = ""
     is_suspended = False
     suspension_reason = ""
 
-    if isinstance(body_text, str) and any(
-        k in body_text.lower() for k in ("suspended", "violation of user policies", "account locked")
-    ):
-        is_suspended = True
+    # Auto-detect login or suspension state rapidly (poll every 350ms)
+    keywords = ("suspended until", "account has been suspended", "violation of user policies")
+    for _ in range(500):
+        await asyncio.sleep(0.35)
+        try:
+            user_token_raw = await page.evaluate('localStorage.getItem("userToken")')
+            body_text = await page.evaluate("document.body ? document.body.innerText : ''")
+        except Exception:
+            continue
+
+        if isinstance(body_text, str) and any(k in body_text.lower() for k in keywords):
+            is_suspended = True
+            break
+
+        if user_token_raw:
+            break
+
+    if is_suspended:
         notice = await page.evaluate(
             "Array.from(document.querySelectorAll('div,p,span'))"
             ".map(e => e.innerText)"
-            ".find(t => t && (t.includes('account has been suspended') || "
-            "t.includes('violation of user policies'))) || ''"
+            ".find(t => t && t.includes('account has been suspended')) || ''"
         )
-        suspension_reason = (
-            notice.strip()
-            if isinstance(notice, str) and notice
-            else "Account suspended due to user policy violation"
-        )
-        print("\033[91m\n[!] NOTICE: This DeepSeek account is SUSPENDED!\033[0m")
-        if suspension_reason:
-            print(f"\033[93m    Details: {suspension_reason}\033[0m")
+        if isinstance(notice, str) and notice:
+            lines = [
+                line.strip()
+                for line in notice.splitlines()
+                if line.strip() and "Start chatting" not in line
+            ]
+            suspension_reason = " ".join(lines)
+        if not suspension_reason:
+            suspension_reason = "Account suspended due to user policy violation"
+
+        print("\033[91m[!] NOTICE: This DeepSeek account is SUSPENDED!\033[0m")
+        print(f"\033[93m    Details: {suspension_reason}\033[0m\n")
+    elif user_token_raw:
+        print("\033[92m[✓] Login detected successfully! Capturing token & cookies...\033[0m\n")
 
     raw_cookies = await browser.cookies.get_all(requests_cookie_format=False)
     cookies_dict = {c.name: c.value for c in raw_cookies}
 
-    user_token_raw = await page.evaluate('localStorage.getItem("userToken")')
     if user_token_raw:
         try:
             user_token = json.loads(user_token_raw).get("value", user_token_raw)
@@ -154,25 +191,32 @@ async def _refresh_via_manual_login_async() -> None:
             user_token = user_token_raw
         cookies_dict["userToken"] = user_token
 
-    user_agent = await page.evaluate("navigator.userAgent")
-    browser.stop()
+    try:
+        user_agent = await page.evaluate("navigator.userAgent")
+    except Exception:
+        user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/132.0.0.0"
+
+    try:
+        browser.stop()
+    except Exception:
+        pass
+    await asyncio.sleep(0.3)
 
     _save_cookies(cookies_dict, user_agent, suspended=is_suspended, suspension_reason=suspension_reason)
     if is_suspended:
-        print("\033[91mCookies saved but account is flagged as SUSPENDED.\033[0m")
+        print("\033[91mCookies saved, but account is flagged as SUSPENDED.\033[0m")
     else:
-        print(f"Cookies saved. Keys: {list(cookies_dict.keys())}")
+        print("\033[92mCookies and userToken saved successfully.\033[0m")
 
 
 def refresh_via_manual_login() -> None:
-    """Interactive cf_clearance + userToken refresh: opens a real, visible
-    browser, waits for a human to log in to chat.deepseek.com, then reads
-    both cookies and the userToken straight from localStorage.
-
-    Use this for first-time setup or when the auth token itself (not just
-    cf_clearance) has expired - refresh_via_bypass_server() only refreshes
-    the Cloudflare cookie, not the account token.
+    """Interactive cf_clearance + userToken refresh with auto-login detection
+    and suppressed process warnings.
     """
+    import warnings
+
+    warnings.filterwarnings("ignore", category=ResourceWarning)
+    warnings.filterwarnings("ignore", category=DeprecationWarning)
     asyncio.run(_refresh_via_manual_login_async())
 
 
