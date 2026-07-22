@@ -23,6 +23,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent
 COOKIE_FILE = ROOT / "data" / "cookies.json"
+ACCOUNTS_DIR = ROOT / "data" / "accounts"
 CODEX_PROFILE_NAME = "deepseek-local"
 CODEX_DEFAULT_LIMIT_PROFILE = "safe"
 CODEX_LIMIT_PROFILES: dict[str, dict[str, int]] = {
@@ -119,7 +120,7 @@ def _ensure_project_venv() -> None:
             )
             raise SystemExit(completed.returncode)
         except KeyboardInterrupt:
-            raise SystemExit(130)
+            raise SystemExit(130) from None
 
     if sys.prefix != sys.base_prefix and importlib.util.find_spec("proxyseek") is not None:
         return
@@ -127,10 +128,12 @@ def _ensure_project_venv() -> None:
     raise SystemExit(f"No project virtual environment was found. Expected .venv, venv, or env inside {ROOT}.")
 
 
-def _token_from_cookies() -> str | None:
+def _token_from_cookies(path: Path = COOKIE_FILE) -> str | None:
     """Read the captured token without ever displaying its value."""
     try:
-        payload = json.loads(COOKIE_FILE.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("suspended") is True:
+            return None
         token_raw = payload.get("cookies", {}).get("userToken")
     except (OSError, json.JSONDecodeError, AttributeError):
         return None
@@ -149,6 +152,148 @@ def _token_from_cookies() -> str | None:
     return token_raw
 
 
+def _auto_next_account_label() -> str:
+    ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    existing = {item.name for item in ACCOUNTS_DIR.iterdir() if item.is_dir()}
+    index = 1
+    while f"acc_{index}" in existing:
+        index += 1
+    return f"acc_{index}"
+
+
+def _managed_account_paths() -> list[Path]:
+    if not ACCOUNTS_DIR.is_dir():
+        return []
+    return [
+        cookie_path
+        for account_dir in sorted(ACCOUNTS_DIR.iterdir(), key=lambda path: path.name.lower())
+        if account_dir.is_dir()
+        and (cookie_path := account_dir / "cookies.json").is_file()
+        and _token_from_cookies(cookie_path) is not None
+    ]
+
+
+def _inspect_account_file(label: str, path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {
+            "label": label,
+            "status": "LOGGED_OUT",
+            "status_str": f"{BRIGHT_YELLOW}LOGGED OUT{RESET}",
+            "cf_str": "No",
+            "mtime_str": "N/A",
+            "reason": "",
+        }
+
+    mtime = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {
+            "label": label,
+            "status": "LOGGED_OUT",
+            "status_str": f"{BRIGHT_YELLOW}INVALID FILE{RESET}",
+            "cf_str": "No",
+            "mtime_str": mtime,
+            "reason": "Corrupt cookies.json",
+        }
+
+    is_suspended = payload.get("suspended") is True
+    reason = payload.get("suspension_reason", "")
+    cookies = payload.get("cookies", {})
+    user_token = cookies.get("userToken")
+    has_cf = bool(cookies.get("cf_clearance"))
+
+    cf_str = f"{BRIGHT_GREEN}Yes{RESET}" if has_cf else f"{DIM}No{RESET}"
+
+    has_token = False
+    if isinstance(user_token, str) and user_token:
+        try:
+            decoded = json.loads(user_token)
+            has_token = bool(decoded.get("value") if isinstance(decoded, dict) else decoded)
+        except json.JSONDecodeError:
+            has_token = True
+
+    if is_suspended:
+        status = "SUSPENDED"
+        status_str = f"{BRIGHT_RED}SUSPENDED{RESET}"
+    elif has_token:
+        status = "ACTIVE"
+        status_str = f"{BRIGHT_GREEN}ACTIVE{RESET}"
+    else:
+        status = "LOGGED_OUT"
+        status_str = f"{BRIGHT_YELLOW}LOGGED OUT{RESET}"
+
+    return {
+        "label": label,
+        "status": status,
+        "status_str": status_str,
+        "cf_str": cf_str,
+        "mtime_str": mtime,
+        "reason": reason if is_suspended else "",
+    }
+
+
+def _show_accounts_status() -> None:
+    ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    accounts_info = []
+
+    account_dirs = sorted(
+        [d for d in ACCOUNTS_DIR.iterdir() if d.is_dir()],
+        key=lambda d: d.name.lower(),
+    )
+
+    for account_dir in account_dirs:
+        cookie_file = account_dir / "cookies.json"
+        accounts_info.append(_inspect_account_file(account_dir.name, cookie_file))
+
+    if COOKIE_FILE.is_file():
+        accounts_info.append(_inspect_account_file("default", COOKIE_FILE))
+
+    print(f"\n{BRIGHT_CYAN}{BOLD}===================================================={RESET}")
+    print(f"{BRIGHT_CYAN}{BOLD}         ProxySeek Multi-Account Overview          {RESET}")
+    print(f"{BRIGHT_CYAN}{BOLD}===================================================={RESET}\n")
+
+    if not accounts_info:
+        print(f" {BRIGHT_YELLOW}No accounts found. Use option 4 to log in to an account.{RESET}\n")
+        print(f"{BRIGHT_CYAN}----------------------------------------------------{RESET}")
+        return
+
+    active_cnt = 0
+    suspended_cnt = 0
+    logged_out_cnt = 0
+
+    print(f" {BOLD}{'Account Label':<16} {'Status':<16} {'CF Cookie':<14} {'Last Updated'}{RESET}")
+    print(f" {CYAN}------------------------------------------------------------{RESET}")
+
+    for acc in accounts_info:
+        label = acc["label"]
+        status = acc["status"]
+        status_str = acc["status_str"]
+        cf_str = acc["cf_str"]
+        mtime_str = acc["mtime_str"]
+        reason = acc["reason"]
+
+        if status == "ACTIVE":
+            active_cnt += 1
+        elif status == "SUSPENDED":
+            suspended_cnt += 1
+        else:
+            logged_out_cnt += 1
+
+        print(f" {BOLD}{label:<16}{RESET} {status_str:<25} {cf_str:<14} {DIM}{mtime_str}{RESET}")
+        if reason:
+            print(f"   {DIM}└─ Details: {reason}{RESET}")
+
+    print(f"\n {CYAN}------------------------------------------------------------{RESET}")
+    print(
+        f" {BOLD}Summary:{RESET} Total: {len(accounts_info)} | "
+        f"Active: {BRIGHT_GREEN}{active_cnt}{RESET} | "
+        f"Suspended: {BRIGHT_RED}{suspended_cnt}{RESET} | "
+        f"Logged Out: {BRIGHT_YELLOW}{logged_out_cnt}{RESET}"
+    )
+    print(f"{BRIGHT_CYAN}===================================================={RESET}")
+
+
 def _server_environment() -> dict[str, str]:
     """Supply the captured login token to servers when .env does not."""
     environment = os.environ.copy()
@@ -157,9 +302,11 @@ def _server_environment() -> dict[str, str]:
         if token:
             environment["DEEPSEEK_AUTH_TOKEN"] = token
             print("Authentication: loaded securely from data/cookies.json")
+        elif managed_count := len(_managed_account_paths()):
+            print(f"Authentication: found {managed_count} authorized managed account(s)")
         else:
             print(
-                "Warning: no authentication token was found. Use menu option 5 before sending API requests."
+                "Warning: no authentication token was found. Use menu option 4 before sending API requests."
             )
     return environment
 
@@ -551,8 +698,11 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
 }
 
 
-def _run(name: str, codex_profile: str | None = None) -> int:
-    label, arguments = COMMANDS[name]
+def _run(name: str, codex_profile: str | None = None, account: str | None = None) -> int:
+    label, configured_arguments = COMMANDS[name]
+    arguments = list(configured_arguments)
+    if name == "login" and account:
+        arguments.extend(["--account", account])
     environment = os.environ.copy()
 
     if name == "codex":
@@ -591,6 +741,20 @@ def _run(name: str, codex_profile: str | None = None) -> int:
 
 def _show_status() -> None:
     token_present = _token_from_cookies() is not None
+    managed_count = len(_managed_account_paths())
+    package_present = importlib.util.find_spec("proxyseek") is not None
+
+    ok_tag = f"{BRIGHT_GREEN}installed{RESET}" if package_present else f"{BRIGHT_RED}not installed{RESET}"
+    cookie_tag = f"{BRIGHT_GREEN}found{RESET}" if COOKIE_FILE.is_file() else f"{BRIGHT_RED}missing{RESET}"
+    token_tag = f"{BRIGHT_GREEN}present{RESET}" if token_present else f"{BRIGHT_YELLOW}missing{RESET}"
+    env_tag = f"{BRIGHT_GREEN}found{RESET}" if (ROOT / ".env").is_file() else f"{DIM}not found{RESET}"
+
+    print(f"\n{BRIGHT_CYAN}{BOLD}ProxySeek v1.0.0 Status{RESET}")
+    print(f"{CYAN}----------------------------------------------------{RESET}")
+    print(f"{BOLD}Project:{RESET}       {ROOT}")
+    print(f"{BOLD}Python:{RESET}        {sys.executable}")
+    print(f"{BOLD}Virtual env:{RESET}   {sys.prefix}")
+    print(f"{BOLD}Package:{RESET}       {ok_tag}")
     package_present = importlib.util.find_spec("proxyseek") is not None
 
     ok_tag = f"{BRIGHT_GREEN}installed{RESET}" if package_present else f"{BRIGHT_RED}not installed{RESET}"
@@ -606,26 +770,35 @@ def _show_status() -> None:
     print(f"{BOLD}Package:{RESET}       {ok_tag}")
     print(f"{BOLD}Cookies file:{RESET}  {cookie_tag}")
     print(f"{BOLD}Login token:{RESET}   {token_tag}")
+    print(f"{BOLD}Managed accounts:{RESET} {managed_count}")
     print(f"{BOLD}Environment:{RESET}   {env_tag}")
     print(f"{CYAN}----------------------------------------------------{RESET}")
 
 
-MENU = f"""
-{BRIGHT_CYAN}{BOLD}===================================================={RESET}
-{BRIGHT_CYAN}{BOLD}  ProxySeek v1.0.0 — AI Proxy & Local Bridge Client {RESET}
-{BRIGHT_CYAN}{BOLD}===================================================={RESET}
-
-{BRIGHT_GREEN}{BOLD} 1.{RESET} {BOLD}Interactive Chat{RESET}                   {DIM}(Terminal CLI chat interface){RESET}
-{BRIGHT_GREEN}{BOLD} 2.{RESET} {BOLD}Native HTTP API{RESET}                    {DIM}(FastAPI endpoint on port 8000){RESET}
-{BRIGHT_GREEN}{BOLD} 3.{RESET} {BOLD}Codex Responses API{RESET}            {DIM}(OpenAI Responses bridge for Codex/VS Code){RESET}
-{BRIGHT_GREEN}{BOLD} 4.{RESET} {BOLD}Log In / Refresh Token{RESET}             {DIM}(Capture Cloudflare & user session){RESET}
-{BRIGHT_GREEN}{BOLD} 5.{RESET} {BOLD}Cloudflare Cookie Refresh{RESET}          {DIM}(Routine cf_clearance refresh){RESET}
-{BRIGHT_GREEN}{BOLD} 6.{RESET} {BOLD}Standalone Bypass Server{RESET}           {DIM}(Headless Cloudflare bypass daemon){RESET}
-{BRIGHT_GREEN}{BOLD} 7.{RESET} {BOLD}Show Setup Status{RESET}                 {DIM}(Verify environment & dependencies){RESET}
-{BRIGHT_RED}{BOLD} 0.{RESET} {BOLD}Exit{RESET}                              {DIM}(Quit launcher){RESET}
-
-{BRIGHT_CYAN}----------------------------------------------------{RESET}
-"""
+MENU = (
+    f"\n{BRIGHT_CYAN}{BOLD}===================================================={RESET}\n"
+    f"{BRIGHT_CYAN}{BOLD}  ProxySeek v1.0.0 — AI Proxy & Local Bridge Client {RESET}\n"
+    f"{BRIGHT_CYAN}{BOLD}===================================================={RESET}\n\n"
+    f"{BRIGHT_GREEN}{BOLD} 1.{RESET} {BOLD}Interactive Chat{RESET}           "
+    f"{DIM}(Terminal CLI chat interface){RESET}\n"
+    f"{BRIGHT_GREEN}{BOLD} 2.{RESET} {BOLD}Native HTTP API{RESET}            "
+    f"{DIM}(FastAPI endpoint on port 8000){RESET}\n"
+    f"{BRIGHT_GREEN}{BOLD} 3.{RESET} {BOLD}Codex Responses API{RESET}    "
+    f"{DIM}(OpenAI Responses bridge for Codex/VS Code){RESET}\n"
+    f"{BRIGHT_GREEN}{BOLD} 4.{RESET} {BOLD}Log In / Add Account{RESET}       "
+    f"{DIM}(Auto-assigns fresh account profile){RESET}\n"
+    f"{BRIGHT_GREEN}{BOLD} 5.{RESET} {BOLD}Cloudflare Cookie Refresh{RESET}  "
+    f"{DIM}(Routine cf_clearance refresh){RESET}\n"
+    f"{BRIGHT_GREEN}{BOLD} 6.{RESET} {BOLD}Standalone Bypass Server{RESET}   "
+    f"{DIM}(Headless Cloudflare bypass daemon){RESET}\n"
+    f"{BRIGHT_GREEN}{BOLD} 7.{RESET} {BOLD}Show Setup Status{RESET}         "
+    f"{DIM}(Verify environment & dependencies){RESET}\n"
+    f"{BRIGHT_GREEN}{BOLD} 8.{RESET} {BOLD}Account Manager / Status{RESET}  "
+    f"{DIM}(View active, suspended, & logged out accounts){RESET}\n"
+    f"{BRIGHT_RED}{BOLD} 0.{RESET} {BOLD}Exit{RESET}                      "
+    f"{DIM}(Quit launcher){RESET}\n\n"
+    f"{BRIGHT_CYAN}----------------------------------------------------{RESET}\n"
+)
 
 
 def _choose_codex_limit_profile() -> str | None:
@@ -657,7 +830,7 @@ def _interactive_menu() -> None:
     while True:
         print(MENU)
         try:
-            choice = input(f"{BRIGHT_CYAN}{BOLD}Choose an option [0-7]: {RESET}").strip().lower()
+            choice = input(f"{BRIGHT_CYAN}{BOLD}Choose an option [0-8]: {RESET}").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print(f"\n{BRIGHT_CYAN}Goodbye.{RESET}")
             return
@@ -674,12 +847,23 @@ def _interactive_menu() -> None:
                 pass
             _clear_screen()
             continue
+        if choice == "8":
+            _clear_screen()
+            _show_accounts_status()
+            try:
+                input(f"\n{DIM}Press Enter to return to menu...{RESET}")
+            except (EOFError, KeyboardInterrupt):
+                pass
+            _clear_screen()
+            continue
+
         command = choices.get(choice)
         if command is None:
-            print(f"{BRIGHT_RED}Invalid option. Choose 0 through 7.{RESET}")
+            print(f"{BRIGHT_RED}Invalid option. Choose 0 through 8.{RESET}")
             continue
 
         codex_profile = None
+        account = None
         if command == "codex":
             try:
                 codex_profile = _choose_codex_limit_profile()
@@ -689,9 +873,13 @@ def _interactive_menu() -> None:
             except ValueError as error:
                 print(error)
                 continue
+        elif command == "login":
+            if account is None:
+                account = _auto_next_account_label()
+                print(f"{BRIGHT_CYAN}Auto-assigned account profile: {BOLD}{account}{RESET}")
 
         _clear_screen()
-        return_code = _run(command, codex_profile)
+        return_code = _run(command, codex_profile, account)
         if return_code not in {0, 130}:
             print(f"\n{BRIGHT_RED}{COMMANDS[command][0]} exited with code {return_code}.{RESET}")
         try:
@@ -718,6 +906,10 @@ def _parse_args() -> argparse.Namespace:
         choices=sorted(CODEX_LIMIT_PROFILES),
         help="apply Safe or Extreme Codex limits; starts the server when used with --run codex",
     )
+    parser.add_argument(
+        "--account",
+        help="authorized account label to use with --run login",
+    )
     return parser.parse_args()
 
 
@@ -734,8 +926,11 @@ def main() -> int:
         return 2
     if args.codex_profile and not args.run:
         return _activate_codex_clients(args.codex_profile)
+    if args.account and args.run != "login":
+        print("--account can only be combined with --run login.")
+        return 2
     if args.run:
-        return _run(args.run, args.codex_profile)
+        return _run(args.run, args.codex_profile, args.account)
 
     _interactive_menu()
     return 0

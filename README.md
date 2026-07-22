@@ -1,6 +1,6 @@
 # ProxySeek
 
-Unofficial Python client and local HTTP server bridge for DeepSeek web chat, featuring automated Cloudflare-challenge bypass and seamless integration with **OpenAI Codex / VS Code extension**.
+Unofficial Python client and local HTTP server bridge for authorized DeepSeek web-chat accounts, with local browser-assisted clearance refresh and integration with **OpenAI Codex / VS Code extension**.
 
 ---
 
@@ -8,7 +8,8 @@ Unofficial Python client and local HTTP server bridge for DeepSeek web chat, fea
 
 - **Codex & VS Code Extension Support**: Built-in OpenAI Responses API bridge (`/v1/responses`, `/v1/models`) supporting model catalog profiles (**DeepSeek Chat (Local)** and **DeepSeek Expert (Local)**).
 - **All-in-One Launcher (`main.py`)**: ANSI-colored interactive manager that automatically handles virtual environment detection, setup, and profile configuration.
-- **Cloudflare Bypass**: Automated browser-driven solver for `cf_clearance` challenges mid-session.
+- **Authorized Multi-Account Routing**: Round-robins new sessions across manually authenticated accounts while keeping each conversation sticky to one account.
+- **Local Clearance Refresh**: Browser-assisted refresh of `cf_clearance` for accounts you control.
 - **Python Client & API**: Pure Python client (`DeepSeekAPI`) and FastAPI native server for chat, file uploads, and streaming completions.
 
 ---
@@ -38,6 +39,30 @@ python main.py
 
 ## Features & Usage
 
+### Authorized Multi-Account Setup
+
+Each account must be authenticated manually in the visible browser. ProxySeek does not create accounts, store passwords, bypass signup CAPTCHAs, or replay a rate-limited request through another account.
+
+```bash
+python main.py --run login --account personal
+python main.py --run login --account work
+```
+
+Credentials are stored in gitignored files under `data/accounts/<label>/cookies.json`. When the API or Codex server starts, it discovers valid account files automatically. New chat sessions are assigned round-robin; an existing conversation remains on its original account. Errors and rate limits are returned to the caller rather than retried on another account.
+
+The older `data/cookies.json` and `DEEPSEEK_AUTH_TOKEN` configurations remain supported as a `default` account.
+
+### Clearance Refresh Daemon
+
+The daemon is a short-lived local helper. The refresher starts it, requests clearance for `https://chat.deepseek.com`, and then stops it. The daemon launches Chromium, waits for the Cloudflare interstitial to clear, and returns the browser's cookies and user agent.
+
+- `cf_clearance` proves that the browser passed a Cloudflare challenge; it is not the DeepSeek account login.
+- `userToken` is the account authentication credential captured only by the visible manual-login flow.
+- Automated clearance refresh preserves the existing `userToken` when the temporary browser does not return one.
+- The daemon binds only to `127.0.0.1`, accepts only the DeepSeek HTTPS origin, and does not expose the former HTML/cookie-header endpoint.
+
+Use this only with accounts and services you are authorized to access, and do not expose the daemon port to a network.
+
 ### Codex & VS Code Extension Integration
 
 ProxySeek includes an OpenAI Responses API compatibility server (`proxyseek.server.openai_compat.app`) that integrates directly with Codex CLI and official VS Code extensions.
@@ -64,6 +89,7 @@ Configuration options live in `proxyseek.config.Settings` and can be set in `.en
 |---|---|---|
 | `DEEPSEEK_AUTH_TOKEN` | *(empty)* | Account bearer token for DeepSeek chat |
 | `DEEPSEEK_DATA_DIR` | `data` | Directory where `cookies.json` is stored |
+| `DEEPSEEK_ACCOUNTS_DIR` | `data/accounts` | Directory containing authorized account subdirectories |
 | `FASTAPI_SERVER_PORT` | `8018` | Native HTTP API server port |
 | `CODEX_COMPAT_PORT` | `8000` | OpenAI Responses API bridge port |
 | `SERVER_PORT` | `8000` | Cloudflare bypass daemon port |
@@ -119,6 +145,7 @@ pytest
 
 ```
 src/proxyseek/
+├── accounts.py               # Authorized discovery and sticky routing
 ├── config.py                 # Pydantic Settings & environment defaults
 ├── exceptions.py             # Shared DeepSeek error hierarchy
 ├── pow/solver.py             # WASM proof-of-work challenge solver

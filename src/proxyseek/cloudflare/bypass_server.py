@@ -13,14 +13,12 @@ the new package layout.
 
 import argparse
 import atexit
-import json
-import re
 import time
 from urllib.parse import urlparse
 
 import uvicorn
 from DrissionPage import ChromiumOptions, ChromiumPage
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from pyvirtualdisplay import Display
 
@@ -65,18 +63,19 @@ class CookieResponse(BaseModel):
 
 
 def is_safe_url(url: str) -> bool:
-    """Rejects localhost/private-network/file:// targets - this endpoint
-    would otherwise let any caller make our browser fetch arbitrary internal
-    URLs (SSRF via a `curl -sf http://127.0.0.1:8000/cookies?url=...`)."""
-    parsed_url = urlparse(url)
-    ip_pattern = re.compile(
-        r"^(127\.0\.0\.1|localhost|0\.0\.0\.0|::1|10\.\d+\.\d+\.\d+|"
-        r"172\.1[6-9]\.\d+\.\d+|172\.2[0-9]\.\d+\.\d+|172\.3[0-1]\.\d+\.\d+|192\.168\.\d+\.\d+)$"
-    )
-    hostname = parsed_url.hostname
-    if (hostname and ip_pattern.match(hostname)) or parsed_url.scheme == "file":
+    """Allow only the single HTTPS origin used by the local refresher."""
+    try:
+        parsed_url = urlparse(url)
+        port = parsed_url.port
+    except ValueError:
         return False
-    return True
+    return (
+        parsed_url.scheme == "https"
+        and parsed_url.hostname == "chat.deepseek.com"
+        and port in (None, 443)
+        and parsed_url.username is None
+        and parsed_url.password is None
+    )
 
 
 def verify_page_loaded(driver: ChromiumPage) -> bool:
@@ -139,34 +138,22 @@ async def health_check() -> dict[str, str]:
 
 
 @app.get("/cookies", response_model=CookieResponse)
-async def get_cookies(url: str, retries: int = 5, proxy: str | None = None):
+def get_cookies(url: str, retries: int = 5, proxy: str | None = None):
     if not is_safe_url(url):
         raise HTTPException(status_code=400, detail="Invalid URL")
+    driver: ChromiumPage | None = None
     try:
         driver = bypass_cloudflare(url, retries, _log_enabled, proxy)
+        if not is_safe_url(driver.url):
+            raise RuntimeError("Browser was redirected outside the permitted origin")
         cookies = {c.get("name", ""): c.get("value", " ") for c in driver.cookies()}
         user_agent = driver.user_agent
-        driver.quit()
         return CookieResponse(cookies=cookies, user_agent=user_agent)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
-
-
-@app.get("/html")
-async def get_html(url: str, retries: int = 5, proxy: str | None = None):
-    if not is_safe_url(url):
-        raise HTTPException(status_code=400, detail="Invalid URL")
-    try:
-        driver = bypass_cloudflare(url, retries, _log_enabled, proxy)
-        html = driver.html
-        cookies_json = {c.get("name", ""): c.get("value", " ") for c in driver.cookies()}
-        response = Response(content=html, media_type="text/html")
-        response.headers["cookies"] = json.dumps(cookies_json)
-        response.headers["user_agent"] = driver.user_agent
-        driver.quit()
-        return response
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    finally:
+        if driver is not None:
+            driver.quit()
 
 
 def main() -> None:
@@ -190,7 +177,7 @@ def main() -> None:
 
     _log_enabled = not args.nolog
 
-    uvicorn.run(app, host="0.0.0.0", port=settings.server_port)
+    uvicorn.run(app, host="127.0.0.1", port=settings.server_port)
 
 
 if __name__ == "__main__":

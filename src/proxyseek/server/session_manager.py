@@ -24,6 +24,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from proxyseek.accounts import AccountPool
 from proxyseek.client.api import DeepSeekAPI
 from proxyseek.server.schemas import ChatMessage, SessionInfo
 
@@ -43,7 +44,7 @@ class ChatSession:
 class SessionManager:
     """Thread-safe in-memory store of chat sessions."""
 
-    def __init__(self, api: DeepSeekAPI) -> None:
+    def __init__(self, api: DeepSeekAPI | AccountPool) -> None:
         self._api = api
         self._sessions: dict[str, ChatSession] = {}
         self._global_lock = threading.Lock()

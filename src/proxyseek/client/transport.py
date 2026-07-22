@@ -154,7 +154,13 @@ class Transport:
         """
         try:
             subprocess.run(
-                [sys.executable, "-m", "proxyseek.cloudflare.cookie_refresher"],
+                [
+                    sys.executable,
+                    "-m",
+                    "proxyseek.cloudflare.cookie_refresher",
+                    "--cookies-path",
+                    str(self.cookies_path),
+                ],
                 check=True,
                 timeout=90,
                 capture_output=True,

@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 import requests
 
@@ -44,20 +45,40 @@ from proxyseek.config import get_settings
 logger = logging.getLogger(__name__)
 
 
+def _merge_refreshed_cookies(cookies: dict, cookies_path: Path) -> dict:
+    """Keep the account token when an automated clearance refresh omits it."""
+    refreshed = dict(cookies)
+    if refreshed.get("userToken"):
+        return refreshed
+    try:
+        existing = json.loads(cookies_path.read_text(encoding="utf-8"))
+        user_token = existing.get("cookies", {}).get("userToken")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return refreshed
+    if isinstance(user_token, str) and user_token:
+        refreshed["userToken"] = user_token
+    return refreshed
+
+
 def _save_cookies(
-    cookies: dict, user_agent: str, suspended: bool = False, suspension_reason: str = ""
+    cookies: dict,
+    user_agent: str,
+    suspended: bool = False,
+    suspension_reason: str = "",
+    cookies_path: Path | None = None,
 ) -> None:
     settings = get_settings()
-    settings.cookies_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path = cookies_path or settings.cookies_path
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "cookies": cookies,
         "user_agent": user_agent,
         "suspended": suspended,
         "suspension_reason": suspension_reason,
     }
-    with open(settings.cookies_path, "w", encoding="utf-8") as f:
+    with open(target_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
-    logger.info("Cookies saved to %s (suspended=%s)", settings.cookies_path, suspended)
+    logger.info("Cookies saved to %s (suspended=%s)", target_path, suspended)
 
 
 def _fetch_cookies_from_bypass_server(server_url: str, max_retries: int = 5) -> dict | None:
@@ -73,7 +94,7 @@ def _fetch_cookies_from_bypass_server(server_url: str, max_retries: int = 5) -> 
     return None
 
 
-def refresh_via_bypass_server() -> bool:
+def refresh_via_bypass_server(cookies_path: Path | None = None) -> bool:
     """Automated cf_clearance refresh: launches cloudflare.bypass_server as a
     background subprocess, asks it to solve the Cloudflare challenge for
     chat.deepseek.com, saves the resulting cookies, then tears the
@@ -104,13 +125,28 @@ def refresh_via_bypass_server() -> bool:
             logger.error("Failed to obtain valid cookies from bypass server after all attempts")
             return False
 
-        _save_cookies(cookies_data.get("cookies", {}), cookies_data.get("user_agent", ""))
+        target_path = cookies_path or settings.cookies_path
+        refreshed_cookies = _merge_refreshed_cookies(
+            cookies_data.get("cookies", {}),
+            target_path,
+        )
+        _save_cookies(
+            refreshed_cookies,
+            cookies_data.get("user_agent", ""),
+            cookies_path=target_path,
+        )
         return True
     finally:
-        process.terminate()
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
 
 
-async def _refresh_via_manual_login_async() -> None:
+async def _refresh_via_manual_login_async(cookies_path: Path | None = None) -> None:
     import nodriver as uc
 
     for logger_name in (
@@ -213,7 +249,13 @@ async def _refresh_via_manual_login_async() -> None:
             pass
         await asyncio.sleep(0.3)
 
-        _save_cookies(cookies_dict, user_agent, suspended=is_suspended, suspension_reason=suspension_reason)
+        _save_cookies(
+            cookies_dict,
+            user_agent,
+            suspended=is_suspended,
+            suspension_reason=suspension_reason,
+            cookies_path=cookies_path,
+        )
         if is_suspended:
             print("\033[91mCookies saved, but account is flagged as SUSPENDED.\033[0m")
         else:
@@ -222,7 +264,7 @@ async def _refresh_via_manual_login_async() -> None:
         shutil.rmtree(clean_profile_dir, ignore_errors=True)
 
 
-def refresh_via_manual_login() -> None:
+def refresh_via_manual_login(cookies_path: Path | None = None) -> None:
     """Interactive cf_clearance + userToken refresh with auto-login detection
     and suppressed process warnings.
     """
@@ -230,7 +272,7 @@ def refresh_via_manual_login() -> None:
 
     warnings.filterwarnings("ignore", category=ResourceWarning)
     warnings.filterwarnings("ignore", category=DeprecationWarning)
-    asyncio.run(_refresh_via_manual_login_async())
+    asyncio.run(_refresh_via_manual_login_async(cookies_path))
 
 
 def main() -> None:
@@ -242,13 +284,38 @@ def main() -> None:
         action="store_true",
         help="Interactive login flow via a visible browser (also captures a fresh userToken)",
     )
+    parser.add_argument(
+        "--account",
+        help="Account label for manual login; saves under data/accounts/<label>/cookies.json",
+    )
+    parser.add_argument(
+        "--cookies-path",
+        type=Path,
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
 
+    if args.account and args.cookies_path:
+        parser.error("--account and --cookies-path cannot be combined")
+    cookies_path = args.cookies_path
+    if args.account:
+        if not args.manual:
+            parser.error("--account requires --manual")
+        account = args.account.strip()
+        if (
+            not account
+            or len(account) > 64
+            or account in {".", ".."}
+            or any(not (character.isalnum() or character in "-_.") for character in account)
+        ):
+            parser.error("account labels may contain only letters, numbers, '-', '_' and '.'")
+        cookies_path = get_settings().accounts_path / account / "cookies.json"
+
     if args.manual:
-        refresh_via_manual_login()
+        refresh_via_manual_login(cookies_path)
         return
 
-    if not refresh_via_bypass_server():
+    if not refresh_via_bypass_server(cookies_path):
         sys.exit(1)
 
 

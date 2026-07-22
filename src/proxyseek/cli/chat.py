@@ -13,49 +13,32 @@ message when cookies.json/userToken is missing, and Ctrl+C no longer prints
 a traceback.
 """
 
-import json
 import sys
 
-from proxyseek.client.api import DeepSeekAPI
+from proxyseek.accounts import AccountPool
 from proxyseek.config import get_settings
+from proxyseek.exceptions import AuthenticationError
 
 
-def _load_token_from_cookies() -> str:
-    settings = get_settings()
-    if not settings.cookies_path.is_file():
-        print(
-            f"error: {settings.cookies_path} not found - run "
-            "`python -m proxyseek.cloudflare.cookie_refresher --manual` first "
-            "to log in and capture a userToken.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    with open(settings.cookies_path, encoding="utf-8") as f:
-        cookies_file = json.load(f)
-
-    token_raw = cookies_file.get("cookies", {}).get("userToken")
-    if not token_raw:
-        print(
-            f"error: no userToken found in {settings.cookies_path} - run "
-            "`python -m proxyseek.cloudflare.cookie_refresher --manual` to capture one.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
+def _load_account_pool() -> AccountPool:
     try:
-        return json.loads(token_raw)["value"]
-    except (json.JSONDecodeError, KeyError, TypeError):
-        return token_raw
+        return AccountPool.from_settings(get_settings())
+    except AuthenticationError as error:
+        print(
+            f"error: {error}\n"
+            "Run `python -m proxyseek.cloudflare.cookie_refresher --manual "
+            "--account <label>` to log in to an authorized account.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from error
 
 
 def main() -> None:
-    token = _load_token_from_cookies()
-    api = DeepSeekAPI(token)
+    api = _load_account_pool()
     chat_id = api.create_chat_session()
     parent_id = None
 
-    print("Chat started. Type /exit to quit.\n")
+    print(f"Chat started with {api.account_count} authorized account(s). Type /exit to quit.\n")
 
     try:
         while True:

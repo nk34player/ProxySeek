@@ -19,6 +19,7 @@ import threading
 
 from fastapi import HTTPException
 
+from proxyseek.accounts import AccountPool
 from proxyseek.client.api import DeepSeekAPI
 from proxyseek.config import get_settings
 from proxyseek.exceptions import AuthenticationError
@@ -26,12 +27,12 @@ from proxyseek.server.session_manager import SessionManager
 
 logger = logging.getLogger(__name__)
 
-_api: DeepSeekAPI | None = None
+_api: DeepSeekAPI | AccountPool | None = None
 _session_manager: SessionManager | None = None
 _init_lock = threading.Lock()
 
 
-def get_deepseek_api() -> DeepSeekAPI | None:
+def get_deepseek_api() -> DeepSeekAPI | AccountPool | None:
     """Returns the initialized DeepSeekAPI instance, or None if
     get_session_manager() has never successfully run. Used by health()
     to inspect cookie state without forcing initialization itself."""
@@ -48,17 +49,16 @@ def get_session_manager() -> SessionManager:
         if _session_manager is not None:
             return _session_manager
         settings = get_settings()
-        if not settings.deepseek_auth_token:
-            raise HTTPException(
-                status_code=500,
-                detail="DEEPSEEK_AUTH_TOKEN is not set in the environment",
-            )
         try:
-            _api = DeepSeekAPI(settings.deepseek_auth_token, cookies_path=settings.cookies_path)
+            _api = AccountPool.from_settings(settings)
         except AuthenticationError as e:
             raise HTTPException(status_code=500, detail=f"Authentication Error: {e}") from e
         _session_manager = SessionManager(_api)
-        logger.info("DeepSeekAPI initialized, cookies_loaded=%s", bool(_api.cookies))
+        logger.info(
+            "DeepSeek account pool initialized, accounts=%d, cookies_loaded=%s",
+            _api.account_count,
+            bool(_api.cookies),
+        )
     return _session_manager
 
 
