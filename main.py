@@ -1,8 +1,9 @@
 """Convenient launcher for proxyseek's chat and server tools.
 
-Run ``python main.py`` from any Python installation.  The launcher finds the
-project's virtual environment, restarts itself with that interpreter, and
-then displays an interactive menu.
+Run ``python main.py`` from any Python installation.  The launcher finds or
+creates the project's virtual environment (.venv), installs dependencies via
+pip if needed, restarts itself with that interpreter, and then displays an
+interactive menu.
 """
 
 from __future__ import annotations
@@ -19,9 +20,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ImportError:
+        tomllib = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parent
+SRC_DIR = str(ROOT / "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
 COOKIE_FILE = ROOT / "data" / "cookies.json"
 ACCOUNTS_DIR = ROOT / "data" / "accounts"
 CODEX_PROFILE_NAME = "deepseek-local"
@@ -84,11 +95,9 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
-def _same_file(first: Path, second: Path) -> bool:
-    try:
-        return os.path.samefile(first, second)
-    except (FileNotFoundError, OSError):
-        return first.resolve() == second.resolve()
+def _is_in_venv(venv_dir: Path) -> bool:
+    """Check if the current Python process is running inside the given virtual environment."""
+    return Path(sys.prefix).resolve() == venv_dir.resolve()
 
 
 def _find_project_python() -> Path | None:
@@ -96,20 +105,31 @@ def _find_project_python() -> Path | None:
     for name in (".venv", "venv", "env"):
         candidate = _venv_python(ROOT / name)
         if candidate.is_file():
-            return candidate.resolve()
+            return candidate
     return None
 
 
 def _ensure_project_venv() -> None:
-    """Relaunch under the local venv before importing project packages."""
+    """Ensure a project virtual environment (.venv) exists and relaunch under it."""
     project_python = _find_project_python()
-    current_python = Path(sys.executable).resolve()
 
-    if project_python is not None:
-        if _same_file(project_python, current_python):
-            return
+    if project_python is None:
+        venv_dir = ROOT / ".venv"
+        print(f"Creating virtual environment in {venv_dir}...", flush=True)
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "venv", str(venv_dir)],
+                cwd=ROOT,
+                check=True,
+            )
+        except subprocess.CalledProcessError as err:
+            raise SystemExit(f"Failed to create virtual environment in {venv_dir}: {err}") from err
+        project_python = _venv_python(venv_dir)
+
+    venv_dir = project_python.parent.parent.resolve()
+    if not _is_in_venv(venv_dir):
         print(
-            f"Using detected virtual environment: {project_python.parent.parent}",
+            f"Using detected virtual environment: {venv_dir}",
             flush=True,
         )
         try:
@@ -122,10 +142,17 @@ def _ensure_project_venv() -> None:
         except KeyboardInterrupt:
             raise SystemExit(130) from None
 
-    if sys.prefix != sys.base_prefix and importlib.util.find_spec("proxyseek") is not None:
-        return
-
-    raise SystemExit(f"No project virtual environment was found. Expected .venv, venv, or env inside {ROOT}.")
+    if importlib.util.find_spec("proxyseek") is None:
+        print("Installing project packages in virtual environment...", flush=True)
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-e", "."],
+                cwd=ROOT,
+                check=True,
+            )
+            importlib.invalidate_caches()
+        except subprocess.CalledProcessError as err:
+            print(f"Warning: automatic pip install failed: {err}", file=sys.stderr)
 
 
 def _token_from_cookies(path: Path = COOKIE_FILE) -> str | None:
@@ -369,14 +396,23 @@ def _upsert_managed_block(content: str, label: str, body: str) -> str:
 
 
 def _remove_managed_block(content: str, label: str) -> str:
-    """Remove one launcher-owned block while preserving all user settings."""
+    """Remove one launcher-owned block while preserving all user settings.
+
+    Interrupted writes from older launcher versions can leave one marker
+    without its partner. Remove that orphan marker and let the later migration
+    steps remove the known managed keys/table instead of refusing to start.
+    """
     begin = f"# BEGIN {label}"
     end = f"# END {label}"
     start = content.find(begin)
     finish = content.find(end)
 
     if (start == -1) != (finish == -1):
-        raise ValueError(f"Codex config contains an incomplete {label!r} block.")
+        orphan = begin if start != -1 else end
+        orphan_line = re.compile(
+            rf"(?m)^[ \t]*{re.escape(orphan)}[ \t]*(?:\r?\n|$)"
+        )
+        return orphan_line.sub("", content, count=1)
     if start == -1:
         return content
 
@@ -458,6 +494,73 @@ def _write_text_if_changed(path: Path, content: str) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _opencode_config_path() -> Path:
+    configured = os.environ.get("XDG_CONFIG_HOME")
+    config_home = Path(configured).expanduser() if configured else Path.home() / ".config"
+    return (config_home / "opencode" / "opencode.json").resolve()
+
+
+def _install_opencode_profile() -> tuple[Path, Path | None]:
+    """Safely upsert only ProxySeek's provider and default model in OpenCode."""
+    config_path = _opencode_config_path()
+    if config_path.is_file():
+        try:
+            original_text = config_path.read_text(encoding="utf-8")
+            config = json.loads(original_text)
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(f"Invalid OpenCode config in {config_path}: {error}") from error
+        if not isinstance(config, dict):
+            raise ValueError(f"Invalid OpenCode config in {config_path}: root must be an object.")
+    else:
+        original_text = ""
+        config = {"$schema": "https://opencode.ai/config.json"}
+
+    providers = config.get("provider")
+    if providers is None:
+        providers = {}
+    if not isinstance(providers, dict):
+        raise ValueError(f"Invalid OpenCode config in {config_path}: provider must be an object.")
+    providers["proxyseek"] = {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "ProxySeek Local",
+        "options": {
+            "baseURL": "http://127.0.0.1:8000/v1",
+            "apiKey": "local-proxyseek",
+        },
+        "models": {
+            "gpt-5.5": {"name": "DeepSeek Chat"},
+            "gpt-5.6-sol": {"name": "DeepSeek Expert"},
+        },
+    }
+    config["provider"] = providers
+    config["model"] = "proxyseek/gpt-5.5"
+    updated_text = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+    json.loads(updated_text)
+
+    backup_path: Path | None = None
+    if updated_text != original_text:
+        if config_path.is_file():
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            backup_path = config_path.with_name(f"opencode.json.proxyseek.backup-{stamp}")
+            shutil.copy2(config_path, backup_path)
+        _write_text_if_changed(config_path, updated_text)
+    return config_path, backup_path
+
+
+def _activate_opencode_client() -> int:
+    try:
+        config_path, backup_path = _install_opencode_profile()
+    except (OSError, ValueError) as error:
+        print(f"Unable to install the OpenCode provider: {error}")
+        return 1
+    print("OpenCode provider 'proxyseek' is installed and active.")
+    print(f"OpenCode config: {config_path}")
+    if backup_path is not None:
+        print(f"Config backup:  {backup_path}")
+    print("Default model:  proxyseek/gpt-5.5")
+    return 0
 
 
 def _codex_model(
@@ -637,7 +740,8 @@ def _install_codex_profile(profile_name: str | None = None) -> tuple[Path, Path,
     config = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
     activated = _activate_codex_config(config, root_body, provider_body)
     # Validate the complete merged document before backing up or replacing it.
-    tomllib.loads(activated)
+    if tomllib is not None:
+        tomllib.loads(activated)
 
     backup_path: Path | None = None
     if activated != config:
@@ -683,13 +787,17 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
         "Codex-compatible OpenAI Responses API",
         ["-m", "proxyseek.server.openai_compat.app"],
     ),
+    "openai": (
+        "OpenAI-compatible Responses server",
+        ["-m", "proxyseek.server.openai_compat.app"],
+    ),
     "login": (
         "Refresh login cookies in a visible browser",
         ["-m", "proxyseek.cloudflare.cookie_refresher", "--manual"],
     ),
     "refresh": (
-        "Routine Cloudflare cookie refresh",
-        ["-m", "proxyseek.cloudflare.cookie_refresher"],
+        "Refresh login cookies in a visible browser",
+        ["-m", "proxyseek.cloudflare.cookie_refresher", "--manual"],
     ),
     "bypass": (
         "Standalone Cloudflare bypass server",
@@ -698,19 +806,35 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
 }
 
 
-def _run(name: str, codex_profile: str | None = None, account: str | None = None) -> int:
+def _run(
+    name: str,
+    codex_profile: str | None = None,
+    account: str | None = None,
+    extra_args: list[str] | None = None,
+    client: str | None = None,
+) -> int:
     label, configured_arguments = COMMANDS[name]
     arguments = list(configured_arguments)
-    if name == "login" and account:
+    if name in {"login", "refresh"} and account:
         arguments.extend(["--account", account])
+    if extra_args:
+        arguments.extend(extra_args)
     environment = os.environ.copy()
 
     if name == "codex":
+        client = "codex"
+    if name == "openai" and client is None:
+        client = "codex"
+    if client == "codex" and name in {"codex", "openai"}:
         activation_result = _activate_codex_clients(codex_profile)
         if activation_result != 0:
             return activation_result
+    elif client == "opencode" and name == "openai":
+        activation_result = _activate_opencode_client()
+        if activation_result != 0:
+            return activation_result
 
-    if name in {"api", "codex"}:
+    if name in {"api", "codex", "openai"}:
         environment = _server_environment()
 
     print(f"\nStarting {label}...")
@@ -718,9 +842,11 @@ def _run(name: str, codex_profile: str | None = None, account: str | None = None
         port = environment.get("FASTAPI_SERVER_PORT", "8018")
         print(f"API:  http://127.0.0.1:{port}")
         print(f"Docs: http://127.0.0.1:{port}/docs")
-    elif name == "codex":
+    elif name in {"codex", "openai"}:
         port = environment.get("CODEX_COMPAT_PORT", "8000")
-        print(f"Codex Responses API: http://127.0.0.1:{port}/v1")
+        print(f"OpenAI-compatible API: http://127.0.0.1:{port}/v1")
+        print(f"Responses:              http://127.0.0.1:{port}/v1/responses")
+        print(f"Chat Completions:        http://127.0.0.1:{port}/v1/chat/completions")
     elif name == "bypass":
         port = environment.get("SERVER_PORT", "8000")
         print(f"Bypass server: http://127.0.0.1:{port}")
@@ -740,21 +866,9 @@ def _run(name: str, codex_profile: str | None = None, account: str | None = None
 
 
 def _show_status() -> None:
+    importlib.invalidate_caches()
     token_present = _token_from_cookies() is not None
     managed_count = len(_managed_account_paths())
-    package_present = importlib.util.find_spec("proxyseek") is not None
-
-    ok_tag = f"{BRIGHT_GREEN}installed{RESET}" if package_present else f"{BRIGHT_RED}not installed{RESET}"
-    cookie_tag = f"{BRIGHT_GREEN}found{RESET}" if COOKIE_FILE.is_file() else f"{BRIGHT_RED}missing{RESET}"
-    token_tag = f"{BRIGHT_GREEN}present{RESET}" if token_present else f"{BRIGHT_YELLOW}missing{RESET}"
-    env_tag = f"{BRIGHT_GREEN}found{RESET}" if (ROOT / ".env").is_file() else f"{DIM}not found{RESET}"
-
-    print(f"\n{BRIGHT_CYAN}{BOLD}ProxySeek v1.0.0 Status{RESET}")
-    print(f"{CYAN}----------------------------------------------------{RESET}")
-    print(f"{BOLD}Project:{RESET}       {ROOT}")
-    print(f"{BOLD}Python:{RESET}        {sys.executable}")
-    print(f"{BOLD}Virtual env:{RESET}   {sys.prefix}")
-    print(f"{BOLD}Package:{RESET}       {ok_tag}")
     package_present = importlib.util.find_spec("proxyseek") is not None
 
     ok_tag = f"{BRIGHT_GREEN}installed{RESET}" if package_present else f"{BRIGHT_RED}not installed{RESET}"
@@ -783,17 +897,15 @@ MENU = (
     f"{DIM}(Terminal CLI chat interface){RESET}\n"
     f"{BRIGHT_GREEN}{BOLD} 2.{RESET} {BOLD}Native HTTP API{RESET}            "
     f"{DIM}(FastAPI endpoint on port 8000){RESET}\n"
-    f"{BRIGHT_GREEN}{BOLD} 3.{RESET} {BOLD}Codex Responses API{RESET}    "
-    f"{DIM}(OpenAI Responses bridge for Codex/VS Code){RESET}\n"
+    f"{BRIGHT_GREEN}{BOLD} 3.{RESET} {BOLD}OpenAI Compatible Response Server{RESET} "
+    f"{DIM}(Choose Codex or OpenCode){RESET}\n"
     f"{BRIGHT_GREEN}{BOLD} 4.{RESET} {BOLD}Log In / Add Account{RESET}       "
     f"{DIM}(Auto-assigns fresh account profile){RESET}\n"
-    f"{BRIGHT_GREEN}{BOLD} 5.{RESET} {BOLD}Cloudflare Cookie Refresh{RESET}  "
-    f"{DIM}(Routine cf_clearance refresh){RESET}\n"
-    f"{BRIGHT_GREEN}{BOLD} 6.{RESET} {BOLD}Standalone Bypass Server{RESET}   "
-    f"{DIM}(Headless Cloudflare bypass daemon){RESET}\n"
-    f"{BRIGHT_GREEN}{BOLD} 7.{RESET} {BOLD}Show Setup Status{RESET}         "
+    f"{BRIGHT_GREEN}{BOLD} 5.{RESET} {BOLD}Cookie Refresh + CF Bypass{RESET} "
+    f"{DIM}(Refreshes saved sessions through a clean browser){RESET}\n"
+    f"{BRIGHT_GREEN}{BOLD} 6.{RESET} {BOLD}Show Setup Status{RESET}         "
     f"{DIM}(Verify environment & dependencies){RESET}\n"
-    f"{BRIGHT_GREEN}{BOLD} 8.{RESET} {BOLD}Account Manager / Status{RESET}  "
+    f"{BRIGHT_GREEN}{BOLD} 7.{RESET} {BOLD}Account Manager / Status{RESET}  "
     f"{DIM}(View active, suspended, & logged out accounts){RESET}\n"
     f"{BRIGHT_RED}{BOLD} 0.{RESET} {BOLD}Exit{RESET}                      "
     f"{DIM}(Quit launcher){RESET}\n\n"
@@ -816,21 +928,32 @@ def _choose_codex_limit_profile() -> str | None:
     raise ValueError(f"{BRIGHT_RED}Invalid limits profile choice.{RESET}")
 
 
+def _choose_openai_client() -> str:
+    print(f"\n{BRIGHT_CYAN}{BOLD}Configure an OpenAI-compatible client{RESET}")
+    print(f"{BRIGHT_GREEN}{BOLD}1. Codex{RESET}    {DIM}(Responses API){RESET}")
+    print(f"{BRIGHT_GREEN}{BOLD}2. OpenCode{RESET} {DIM}(Chat Completions API){RESET}")
+    choice = input(f"{BRIGHT_CYAN}Choose an app [1/2]: {RESET}").strip().lower()
+    if choice in {"1", "codex"}:
+        return "codex"
+    if choice in {"2", "opencode", "open-code"}:
+        return "opencode"
+    raise ValueError(f"{BRIGHT_RED}Invalid app choice.{RESET}")
+
+
 def _interactive_menu() -> None:
     choices = {
         "1": "chat",
         "2": "api",
-        "3": "codex",
+        "3": "openai",
         "4": "login",
         "5": "refresh",
-        "6": "bypass",
     }
 
     _clear_screen()
     while True:
         print(MENU)
         try:
-            choice = input(f"{BRIGHT_CYAN}{BOLD}Choose an option [0-8]: {RESET}").strip().lower()
+            choice = input(f"{BRIGHT_CYAN}{BOLD}Choose an option [0-7]: {RESET}").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print(f"\n{BRIGHT_CYAN}Goodbye.{RESET}")
             return
@@ -838,7 +961,7 @@ def _interactive_menu() -> None:
         if choice in {"0", "q", "quit", "exit"}:
             print(f"{BRIGHT_CYAN}Goodbye.{RESET}")
             return
-        if choice == "7":
+        if choice == "6":
             _clear_screen()
             _show_status()
             try:
@@ -847,7 +970,7 @@ def _interactive_menu() -> None:
                 pass
             _clear_screen()
             continue
-        if choice == "8":
+        if choice == "7":
             _clear_screen()
             _show_accounts_status()
             try:
@@ -859,27 +982,238 @@ def _interactive_menu() -> None:
 
         command = choices.get(choice)
         if command is None:
-            print(f"{BRIGHT_RED}Invalid option. Choose 0 through 8.{RESET}")
+            print(f"{BRIGHT_RED}Invalid option. Choose 0 through 7.{RESET}")
             continue
 
         codex_profile = None
+        selected_client = None
         account = None
-        if command == "codex":
+        extra_args = None
+        if command == "openai":
             try:
-                codex_profile = _choose_codex_limit_profile()
+                selected_client = _choose_openai_client()
+                if selected_client == "codex":
+                    codex_profile = _choose_codex_limit_profile()
             except (EOFError, KeyboardInterrupt):
                 print(f"\n{BRIGHT_YELLOW}Cancelled.{RESET}")
                 continue
             except ValueError as error:
                 print(error)
                 continue
+        elif command == "refresh":
+            managed_profiles = sorted(
+                (
+                    path.name
+                    for path in ACCOUNTS_DIR.iterdir()
+                    if path.is_dir() and (path / "cookies.json").is_file()
+                ),
+                key=str.lower,
+            ) if ACCOUNTS_DIR.is_dir() else []
+            if not managed_profiles:
+                account = _auto_next_account_label()
+                print(
+                    f"{BRIGHT_YELLOW}No saved accounts exist yet. Opening DeepSeek "
+                    f"sign-in for new profile {BOLD}{account}{RESET}"
+                )
+            else:
+                print(f"\n{BRIGHT_CYAN}{BOLD}Select the saved account to refresh:{RESET}")
+                for index, profile in enumerate(managed_profiles, 1):
+                    print(f"  {index}. {profile}")
+                try:
+                    profile_index = int(input(f"{BRIGHT_CYAN}Saved account [1-{len(managed_profiles)}]: {RESET}").strip()) - 1
+                except (EOFError, KeyboardInterrupt, ValueError):
+                    print(f"{BRIGHT_YELLOW}Refresh cancelled.{RESET}")
+                    continue
+                if not 0 <= profile_index < len(managed_profiles):
+                    print(f"{BRIGHT_RED}Invalid saved account selection.{RESET}")
+                    continue
+
+                account = managed_profiles[profile_index]
+                print(f"{BRIGHT_CYAN}Refreshing saved account: {BOLD}{account}{RESET}")
         elif command == "login":
-            if account is None:
+            print(f"\n{BRIGHT_CYAN}{BOLD}Select Account Addition Mode:{RESET}")
+            print(f"  {BRIGHT_GREEN}1.{RESET} Single / Manual Browser Login")
+            print(f"  {BRIGHT_GREEN}2.{RESET} Bulk Import from Microsoft Accounts (.txt)")
+            print(f"  {BRIGHT_YELLOW}3.{RESET} [TEST] Form Fill Test (Opens sign-up page & populates email/password)")
+            print(f"  {BRIGHT_CYAN}4.{RESET} [TEST] Continuous Email Listener & Connection Tester (Listens & tests inbox on working accounts)")
+            mode = input(f"\n{BRIGHT_CYAN}Choose mode [1-4] (default 1): {RESET}").strip()
+            if mode == "4":
+                from proxyseek.cloudflare.ms_auth import (
+                    list_recent_emails,
+                    parse_microsoft_accounts,
+                    wait_for_verification_code,
+                )
+                accounts_file = ROOT / "data" / "email_accounts.txt"
+                if not accounts_file.is_file():
+                    print(f"\n{BRIGHT_RED}[!] data/email_accounts.txt file not found!{RESET}")
+                    continue
+                try:
+                    loaded = parse_microsoft_accounts(accounts_file)
+                except Exception as err:
+                    print(f"{BRIGHT_RED}[!] Error reading data/email_accounts.txt: {err}{RESET}")
+                    continue
+
+                if not loaded:
+                    print(f"\n{BRIGHT_RED}[!] No valid accounts found in data/email_accounts.txt{RESET}")
+                    continue
+
+                assigned_proxies = [acc.get("proxy", "") for acc in loaded]
+                if any(not proxy for proxy in assigned_proxies):
+                    print(
+                        f"\n{BRIGHT_RED}[!] Mode 4 requires one proxy per account. "
+                        f"No usable proxy file was found.{RESET}"
+                    )
+                    continue
+                if len(set(assigned_proxies)) != len(assigned_proxies):
+                    print(
+                        f"\n{BRIGHT_RED}[!] Mode 4 requires {len(loaded)} different proxies, "
+                        f"but only {len(set(assigned_proxies))} unique proxies were assigned.{RESET}"
+                    )
+                    continue
+
+                print(f"\n{BRIGHT_GREEN}[✓] Loaded {len(loaded)} account(s) from data/email_accounts.txt{RESET}")
+                print(
+                    f"{BRIGHT_GREEN}[✓] Assigned {len(assigned_proxies)} different proxies "
+                    f"(one proxy per account; direct fallback disabled).{RESET}"
+                )
+                print(f"{BRIGHT_CYAN}[*] Starting Continuous Email Connection & Inbox Listener Test...{RESET}\n")
+
+                status_rows: list[tuple[str, str, str]] = []
+                try:
+                    for idx, acc in enumerate(loaded, 1):
+                        email_str = acc.get("email", "")
+                        proxy = acc.get("proxy", "")
+                        proxy_scheme = proxy.split("://", 1)[0].upper() if "://" in proxy else "SOCKS5"
+                        proxy_label = f"{proxy_scheme} proxy #{idx}"
+                        print(f"{BRIGHT_CYAN}{'='*70}{RESET}")
+                        print(
+                            f"{BRIGHT_GREEN}[Account #{idx}/{len(loaded)}] Testing Email Connection: "
+                            f"{BOLD}{email_str}{RESET} via {proxy_label}"
+                        )
+                        print(f"{BRIGHT_CYAN}{'='*70}{RESET}")
+
+                        recent = list_recent_emails(acc, limit=5)
+                        if recent is not None:
+                            status_rows.append((email_str, "ACTIVE", proxy_label))
+                            print(
+                                f"{BRIGHT_GREEN}[✓] Successfully connected via Graph API to inbox "
+                                f"for {email_str}! Listening for incoming emails...{RESET}"
+                            )
+                            wait_for_verification_code(acc, timeout_seconds=60, poll_interval=10)
+                        else:
+                            status_rows.append((email_str, "FAILED", proxy_label))
+                            print(
+                                f"{BRIGHT_YELLOW}[!] Graph API connection failed for {email_str}. "
+                                f"Trying next account...{RESET}"
+                            )
+                except KeyboardInterrupt:
+                    print(f"\n{BRIGHT_YELLOW}[!] Test interrupted; showing completed results.{RESET}")
+
+                active_count = sum(status == "ACTIVE" for _, status, _ in status_rows)
+                failed_count = sum(status == "FAILED" for _, status, _ in status_rows)
+                untested_count = len(loaded) - len(status_rows)
+                print(f"\n{BRIGHT_CYAN}{'='*70}{RESET}")
+                print(f"{BOLD}Microsoft Graph Account Status Summary{RESET}")
+                print(f"{BRIGHT_CYAN}{'='*70}{RESET}")
+                for idx, (email_str, status, proxy_label) in enumerate(status_rows, 1):
+                    color = BRIGHT_GREEN if status == "ACTIVE" else BRIGHT_RED
+                    print(f"{idx:>3}. {email_str:<40} {color}{status:<6}{RESET}  {proxy_label}")
+                print(f"{BRIGHT_CYAN}{'-'*70}{RESET}")
+                print(
+                    f"{BRIGHT_GREEN}ACTIVE: {active_count}{RESET} | "
+                    f"{BRIGHT_RED}FAILED: {failed_count}{RESET} | "
+                    f"{BRIGHT_YELLOW}UNTESTED: {untested_count}{RESET}"
+                )
+
+                try:
+                    input(f"\n{DIM}Email connection test completed. Press Enter to return to menu...{RESET}")
+                except (EOFError, KeyboardInterrupt):
+                    pass
+                _clear_screen()
+                continue
+            elif mode == "3":
+                from proxyseek.cloudflare.ms_auth import parse_microsoft_accounts, list_recent_emails
+                test_email = ""
+                test_pass = ""
+                test_proxy = ""
+
+                accounts_file = ROOT / "data" / "email_accounts.txt"
+                if accounts_file.is_file():
+                    try:
+                        loaded = parse_microsoft_accounts(accounts_file)
+                        if loaded and loaded[0].get("email") and loaded[0].get("password"):
+                            first_acc = loaded[0]
+                            test_email = first_acc["email"]
+                            test_pass = first_acc["password"]
+                            test_proxy = first_acc.get("proxy", "")
+                            proxy_info = f" (Proxy: {test_proxy})" if test_proxy else ""
+                            print(f"\n{BRIGHT_GREEN}[✓] Auto-loaded 1st account from data/email_accounts.txt: {BOLD}{test_email}{RESET}{proxy_info}")
+                            print(f"{BRIGHT_CYAN}[*] Connecting to Graph API & fetching recent inbox messages for {test_email}...{RESET}")
+                            list_recent_emails(first_acc, limit=5)
+                    except Exception as err:
+                        print(f"{BRIGHT_YELLOW}[!] Notice: {err}{RESET}")
+
+                if not test_email:
+                    print(f"\n{BRIGHT_YELLOW}[!] data/email_accounts.txt not found or empty. Reverting to manual inputs/defaults.{RESET}")
+                    test_email = input(f"{BRIGHT_CYAN}Enter test email (default: testuser@outlook.com): {RESET}").strip() or "testuser@outlook.com"
+                    test_pass = input(f"{BRIGHT_CYAN}Enter test password (default: TestPass123!): {RESET}").strip() or "TestPass123!"
+                    test_proxy = input(f"{BRIGHT_CYAN}Enter test proxy (optional, press Enter to skip): {RESET}").strip()
+
+                print(f"\n{BRIGHT_YELLOW}[*] Launching browser to test sign-up form fill automation...{RESET}")
+                extra_args = ["--email", test_email, "--password", test_pass, "--test-mode"]
+                if test_proxy:
+                    extra_args.extend(["--proxy", test_proxy])
+                _run("login", account="test_profile", extra_args=extra_args)
+                try:
+                    input(f"\n{DIM}Form fill test finished. Press Enter to return to menu...{RESET}")
+                except (EOFError, KeyboardInterrupt):
+                    pass
+                _clear_screen()
+                continue
+            elif mode == "2":
+                file_path = input(f"{BRIGHT_CYAN}Enter path to accounts file (default: data/email_accounts.txt): {RESET}").strip()
+                if not file_path:
+                    file_path = str(ROOT / "data" / "email_accounts.txt")
+
+                proxy_file = input(f"{BRIGHT_CYAN}Enter path to proxies file (press Enter to auto-check proxies.txt/socks5.txt): {RESET}").strip()
+                try:
+                    from proxyseek.cloudflare.ms_auth import parse_microsoft_accounts
+                    accounts_list = parse_microsoft_accounts(file_path, proxy_filepath=proxy_file if proxy_file else None)
+                except Exception as err:
+                    print(f"{BRIGHT_RED}Failed to read account file: {err}{RESET}")
+                    continue
+
+                if not accounts_list:
+                    print(f"{BRIGHT_YELLOW}No valid accounts found in file.{RESET}")
+                    continue
+
+                print(f"\n{BRIGHT_GREEN}[✓] Loaded {len(accounts_list)} account(s) for bulk processing.{RESET}\n")
+                for idx, acc in enumerate(accounts_list, 1):
+                    account_label = _auto_next_account_label()
+                    proxy_msg = f" (Proxy: {acc['proxy']})" if acc.get("proxy") else ""
+                    print(f"{BRIGHT_CYAN}[+] Processing Account {idx}/{len(accounts_list)}: {BOLD}{acc['email']}{RESET}{proxy_msg} -> Profile: {BOLD}{account_label}{RESET}")
+                    extra_args = ["--email", acc["email"], "--password", acc["password"]]
+                    if acc.get("refresh_token"):
+                        extra_args.extend(["--refresh-token", acc["refresh_token"]])
+                    if acc.get("client_id"):
+                        extra_args.extend(["--client-id", acc["client_id"]])
+                    if acc.get("proxy"):
+                        extra_args.extend(["--proxy", acc["proxy"]])
+
+                    _run("login", account=account_label, extra_args=extra_args)
+
+                try:
+                    input(f"\n{DIM}Bulk provisioning completed. Press Enter to return to menu...{RESET}")
+                except (EOFError, KeyboardInterrupt):
+                    pass
+                _clear_screen()
+                continue
+            else:
                 account = _auto_next_account_label()
                 print(f"{BRIGHT_CYAN}Auto-assigned account profile: {BOLD}{account}{RESET}")
 
         _clear_screen()
-        return_code = _run(command, codex_profile, account)
+        return_code = _run(command, codex_profile, account, extra_args, client=selected_client)
         if return_code not in {0, 130}:
             print(f"\n{BRIGHT_RED}{COMMANDS[command][0]} exited with code {return_code}.{RESET}")
         try:
@@ -904,11 +1238,16 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--codex-profile",
         choices=sorted(CODEX_LIMIT_PROFILES),
-        help="apply Safe or Extreme Codex limits; starts the server when used with --run codex",
+        help="apply Safe or Extreme Codex limits with --run codex or --run openai --client codex",
+    )
+    parser.add_argument(
+        "--client",
+        choices=("codex", "opencode"),
+        help="client to configure when used with --run openai",
     )
     parser.add_argument(
         "--account",
-        help="authorized account label to use with --run login",
+        help="managed account label to use with --run login or --run refresh",
     )
     return parser.parse_args()
 
@@ -921,16 +1260,22 @@ def main() -> int:
     if args.status:
         _show_status()
         return 0
-    if args.codex_profile and args.run and args.run != "codex":
-        print("--codex-profile can only be combined with --run codex.")
+    if args.codex_profile and args.run and args.run not in {"codex", "openai"}:
+        print("--codex-profile can only be combined with --run codex or --run openai.")
         return 2
     if args.codex_profile and not args.run:
         return _activate_codex_clients(args.codex_profile)
-    if args.account and args.run != "login":
-        print("--account can only be combined with --run login.")
+    if args.account and args.run not in {"login", "refresh"}:
+        print("--account can only be combined with --run login or --run refresh.")
+        return 2
+    if args.client and args.run != "openai":
+        print("--client can only be combined with --run openai.")
+        return 2
+    if args.client == "opencode" and args.codex_profile:
+        print("--codex-profile is not used when --client opencode is selected.")
         return 2
     if args.run:
-        return _run(args.run, args.codex_profile, args.account)
+        return _run(args.run, args.codex_profile, args.account, client=args.client)
 
     _interactive_menu()
     return 0

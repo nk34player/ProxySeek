@@ -53,7 +53,11 @@ def get_session_manager() -> SessionManager:
             _api = AccountPool.from_settings(settings)
         except AuthenticationError as e:
             raise HTTPException(status_code=500, detail=f"Authentication Error: {e}") from e
-        _session_manager = SessionManager(_api)
+        _session_manager = SessionManager(
+            _api,
+            state_path=settings.chat_sessions_path,
+            legacy_state_path=settings.legacy_codex_sessions_path,
+        )
         logger.info(
             "DeepSeek account pool initialized, accounts=%d, cookies_loaded=%s",
             _api.account_count,

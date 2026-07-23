@@ -7,12 +7,20 @@ from collections.abc import Generator
 from typing import Any
 
 import pytest
+from fastapi import Request
 from fastapi.responses import StreamingResponse
 
-from proxyseek.server.openai_compat.app import compact_response, create_app, create_response
+from proxyseek.server.openai_compat.app import (
+    compact_response,
+    create_app,
+    create_chat_completion,
+    create_response,
+)
 from proxyseek.server.openai_compat.protocol import (
     CODEX_SUMMARY_PREFIX,
+    chat_completions_planner_prompt,
     build_responses_payload,
+    codex_conversation_key,
     extract_response_tool_call,
     flatten_response_tools,
     responses_planner_prompt,
@@ -23,9 +31,20 @@ class FakeManager:
     def __init__(self, reply: str = "done") -> None:
         self.reply = reply
         self.prompts: list[str] = []
+        self.created_sessions: list[object] = []
+        self.conversation_sessions: dict[str, object] = {}
 
     def create_session(self) -> object:
-        return object()
+        session = object()
+        self.created_sessions.append(session)
+        return session
+
+    def get_or_create_session(self, conversation_key: str | None) -> object:
+        if not conversation_key:
+            return self.create_session()
+        if conversation_key not in self.conversation_sessions:
+            self.conversation_sessions[conversation_key] = self.create_session()
+        return self.conversation_sessions[conversation_key]
 
     def send_message(
         self,
@@ -50,7 +69,240 @@ CUSTOM_TOOL = {"type": "custom", "name": "apply_patch", "description": "Patch fi
 
 def test_app_exposes_required_routes() -> None:
     paths = {route.path for route in create_app().routes}
-    assert {"/v1/models", "/v1/responses", "/v1/responses/compact"} <= paths
+    assert {
+        "/v1/models",
+        "/v1/responses",
+        "/v1/responses/compact",
+        "/v1/chat/completions",
+    } <= paths
+
+
+def test_chat_completions_prompt_preserves_opencode_messages_tools_and_results() -> None:
+    body = {
+        "model": "gpt-5.5",
+        "messages": [
+            {"role": "system", "content": "Follow the repository rules."},
+            {"role": "user", "content": "Inspect the project."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "shell_command", "arguments": '{"command":"pwd"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "/repo"},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "shell_command",
+                    "description": "Run a command",
+                    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+                },
+            }
+        ],
+    }
+
+    prompt = chat_completions_planner_prompt(body, code_root="/repo")
+
+    assert "Follow the repository rules." in prompt
+    assert "Inspect the project." in prompt
+    assert "shell_command" in prompt
+    assert '{"command":"pwd"}' in prompt
+    assert "/repo" in prompt
+
+
+def test_non_streaming_chat_completion_text_response() -> None:
+    manager = FakeManager("hello")
+    result = create_chat_completion(
+        {
+            "model": "gpt-5.5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": False,
+        },
+        manager=manager,  # type: ignore[arg-type]
+    )
+
+    assert result["object"] == "chat.completion"
+    assert result["model"] == "gpt-5.5"
+    assert result["choices"] == [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "hello"},
+            "finish_reason": "stop",
+        }
+    ]
+    assert result["usage"]["total_tokens"] >= 2
+
+
+def test_non_streaming_chat_completion_returns_function_tool_call() -> None:
+    manager = FakeManager('{"tool":"shell_command","arguments":{"command":"pwd"}}')
+    result = create_chat_completion(
+        {
+            "model": "gpt-5.5",
+            "messages": [{"role": "user", "content": "inspect"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "shell_command",
+                        "description": "Run a command",
+                        "parameters": {"type": "object"},
+                    },
+                }
+            ],
+        },
+        manager=manager,  # type: ignore[arg-type]
+    )
+
+    choice = result["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    tool_call = choice["message"]["tool_calls"][0]
+    assert tool_call["type"] == "function"
+    assert tool_call["function"]["name"] == "shell_command"
+    assert json.loads(tool_call["function"]["arguments"]) == {"command": "pwd"}
+
+
+@pytest.mark.asyncio
+async def test_streaming_chat_completion_has_openai_chunks_and_done_marker() -> None:
+    response = create_chat_completion(
+        {
+            "model": "gpt-5.5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        },
+        manager=FakeManager("hello"),  # type: ignore[arg-type]
+    )
+    assert isinstance(response, StreamingResponse)
+    raw_chunks = [chunk async for chunk in response.body_iterator]
+    text = "".join(chunk.decode() if isinstance(chunk, bytes) else chunk for chunk in raw_chunks)
+    payloads = [
+        json.loads(line.removeprefix("data: "))
+        for line in text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+
+    assert payloads[0]["object"] == "chat.completion.chunk"
+    assert payloads[0]["choices"][0]["delta"] == {"role": "assistant"}
+    assert any(payload["choices"][0]["delta"].get("content") == "hello" for payload in payloads)
+    assert payloads[-1]["choices"][0]["finish_reason"] == "stop"
+    assert text.endswith("data: [DONE]\n\n")
+
+
+def test_chat_completions_reuse_and_isolate_opencode_sessions() -> None:
+    manager = FakeManager("ok")
+    body = {
+        "model": "gpt-5.5",
+        "messages": [{"role": "user", "content": "first"}],
+    }
+
+    create_chat_completion(
+        body,
+        manager=manager,  # type: ignore[arg-type]
+        request_headers={"x-session-id": "opencode-session-1"},
+    )
+    create_chat_completion(
+        {**body, "messages": [{"role": "user", "content": "continued"}]},
+        manager=manager,  # type: ignore[arg-type]
+        request_headers={"x-session-id": "opencode-session-1"},
+    )
+    create_chat_completion(
+        body,
+        manager=manager,  # type: ignore[arg-type]
+        request_headers={"x-session-id": "opencode-session-2"},
+    )
+
+    assert len(manager.created_sessions) == 2
+    assert all(key.startswith("chat-completion:") for key in manager.conversation_sessions)
+
+
+def test_codex_and_opencode_sessions_are_separate_with_the_same_identity() -> None:
+    manager = FakeManager("ok")
+
+    create_response(
+        {
+            "model": "gpt-5.5",
+            "conversation": "same-client-identity",
+            "input": "Codex request",
+        },
+        manager=manager,  # type: ignore[arg-type]
+    )
+    create_chat_completion(
+        {
+            "model": "gpt-5.5",
+            "conversation": "same-client-identity",
+            "messages": [{"role": "user", "content": "OpenCode request"}],
+        },
+        manager=manager,  # type: ignore[arg-type]
+    )
+
+    keys = list(manager.conversation_sessions)
+    assert len(manager.created_sessions) == 2
+    assert len(keys) == 2
+    assert any(key.startswith("response:") for key in keys)
+    assert any(key.startswith("chat-completion:") for key in keys)
+    assert keys[0].split(":", 1)[1] == keys[1].split(":", 1)[1]
+
+
+def test_chat_completions_reuse_opencode_session_affinity_header() -> None:
+    manager = FakeManager("ok")
+    first = {"model": "gpt-5.5", "messages": [{"role": "user", "content": "first"}]}
+    second = {"model": "gpt-5.5", "messages": [{"role": "user", "content": "continued"}]}
+
+    create_chat_completion(
+        first,
+        manager=manager,  # type: ignore[arg-type]
+        request_headers={"x-session-affinity": "opencode-persistent-session"},
+    )
+    create_chat_completion(
+        second,
+        manager=manager,  # type: ignore[arg-type]
+        request_headers={"x-session-affinity": "opencode-persistent-session"},
+    )
+
+    assert len(manager.created_sessions) == 1
+
+
+def test_opencode_session_identity_is_hashed_before_storage() -> None:
+    raw_session_id = "opencode-private-session-id"
+
+    key = codex_conversation_key(
+        {"model": "gpt-5.5", "messages": [{"role": "user", "content": "hello"}]},
+        request_headers={"X-Session-Id": raw_session_id},
+    )
+
+    assert key is not None
+    assert raw_session_id not in key
+    assert key.startswith("codex_")
+    digest = key.removeprefix("codex_")
+    assert len(digest) == 64
+    assert all(character in "0123456789abcdef" for character in digest)
+
+
+def test_chat_completions_route_forwards_opencode_session_header() -> None:
+    manager = FakeManager("ok")
+    route = next(route for route in create_app().routes if route.path == "/v1/chat/completions")
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"x-session-id", b"opencode-session-123")],
+            "query_string": b"",
+        }
+    )
+    first = {"model": "gpt-5.5", "messages": [{"role": "user", "content": "first"}]}
+    second = {"model": "gpt-5.5", "messages": [{"role": "user", "content": "second"}]}
+
+    route.endpoint(first, request, manager)
+    route.endpoint(second, request, manager)
+
+    assert len(manager.created_sessions) == 1
 
 
 def test_namespace_tools_are_flattened() -> None:
@@ -72,6 +324,61 @@ def test_planner_prompt_preserves_tool_result_continuation() -> None:
     assert "shell_command" in prompt
     assert "Exit code: 0\nOK" in prompt
     assert "C:\\repo" in prompt
+
+
+def test_conversation_key_prefers_codex_thread_id() -> None:
+    first = {
+        "instructions": "<cwd>/repo</cwd>",
+        "client_metadata": {"thread_id": "thread-123", "turn_id": "turn-1"},
+        "input": "first request",
+    }
+    continuation = {
+        "instructions": "<cwd>/repo</cwd>",
+        "client_metadata": {"thread_id": "thread-123", "turn_id": "turn-2"},
+        "input": "different request payload",
+    }
+
+    assert codex_conversation_key(first) == codex_conversation_key(continuation)
+
+
+def test_conversation_key_falls_back_to_workspace_and_first_user_message() -> None:
+    first = {
+        "instructions": "<cwd>/repo</cwd>",
+        "input": [{"type": "message", "role": "user", "content": "fix it"}],
+    }
+    continuation = {
+        "instructions": "<cwd>/repo</cwd>",
+        "input": [
+            {"type": "message", "role": "user", "content": "fix it"},
+            {"type": "function_call_output", "output": "done"},
+        ],
+    }
+
+    assert codex_conversation_key(first) == codex_conversation_key(continuation)
+
+
+def test_conversation_key_uses_codex_session_header_across_server_restart() -> None:
+    """Codex keeps its task id in the session_id request header.
+
+    The body-level prompt cache key and input can change when the local
+    Responses server reconnects.  Those transient values must not create a
+    second DeepSeek chat for the same still-open Codex task.
+    """
+    before_restart = {
+        "instructions": "<cwd>/repo</cwd>",
+        "prompt_cache_key": "connection-before-restart",
+        "input": [{"type": "message", "role": "user", "content": "fix it"}],
+    }
+    after_restart = {
+        "instructions": "<cwd>/repo</cwd>",
+        "prompt_cache_key": "connection-after-restart",
+        "input": [{"type": "function_call_output", "output": "inspection complete"}],
+    }
+    request_headers = {"session_id": "codex-task-123"}
+
+    assert codex_conversation_key(
+        before_restart, request_headers=request_headers
+    ) == codex_conversation_key(after_restart, request_headers=request_headers)
 
 
 def test_extracts_function_and_custom_tool_calls() -> None:
@@ -144,6 +451,63 @@ def test_non_streaming_text_response() -> None:
     )
     assert result["output"][0]["content"][0]["text"] == "hello"
     assert result["end_turn"] is True
+
+
+def test_responses_reuse_one_deepseek_chat_for_one_codex_conversation() -> None:
+    manager = FakeManager("ok")
+    first = {
+        "model": "deepseek-chat",
+        "instructions": "<cwd>/repo</cwd>",
+        "client_metadata": {"thread_id": "thread-123", "turn_id": "turn-1"},
+        "input": [{"type": "message", "role": "user", "content": "fix it"}],
+    }
+    continuation = {
+        **first,
+        "client_metadata": {"thread_id": "thread-123", "turn_id": "turn-2"},
+        "input": [
+            {"type": "message", "role": "user", "content": "fix it"},
+            {"type": "function_call_output", "output": "inspection complete"},
+        ],
+    }
+
+    create_response(first, manager=manager)  # type: ignore[arg-type]
+    create_response(continuation, manager=manager)  # type: ignore[arg-type]
+
+    assert len(manager.created_sessions) == 1
+
+
+def test_responses_route_forwards_codex_session_header() -> None:
+    manager = FakeManager("ok")
+    app = create_app()
+    route = next(route for route in app.routes if route.path == "/v1/responses")
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [(b"session_id", b"codex-task-123")],
+            "query_string": b"",
+        }
+    )
+    before_restart = {
+        "model": "deepseek-chat",
+        "instructions": "<cwd>/repo</cwd>",
+        "prompt_cache_key": "connection-before-restart",
+        "input": [{"type": "message", "role": "user", "content": "fix it"}],
+    }
+    after_restart = {
+        "model": "deepseek-chat",
+        "instructions": "<cwd>/repo</cwd>",
+        "prompt_cache_key": "connection-after-restart",
+        "input": [{"type": "function_call_output", "output": "inspection complete"}],
+    }
+
+    first = route.endpoint(before_restart, request, manager)
+    second = route.endpoint(after_restart, request, manager)
+
+    assert first["object"] == "response"
+    assert second["object"] == "response"
+    assert len(manager.created_sessions) == 1
 
 
 def test_function_response_uses_json_arguments() -> None:

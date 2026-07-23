@@ -58,6 +58,16 @@ class Settings(BaseSettings):
     def accounts_path(self) -> Path:
         return self.accounts_dir if self.accounts_dir is not None else self.data_dir / "accounts"
 
+    @property
+    def chat_sessions_path(self) -> Path:
+        """Restart-safe client conversation to DeepSeek chat assignments."""
+        return self.data_dir / "chat_sessions.json"
+
+    @property
+    def legacy_codex_sessions_path(self) -> Path:
+        """Previous state filename retained for one-time migration."""
+        return self.data_dir / "codex_sessions.json"
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -57,6 +57,24 @@ def test_new_sessions_round_robin_and_stay_sticky() -> None:
     assert second.chat_sessions == [second_session]
 
 
+def test_persisted_session_lease_restores_to_original_account() -> None:
+    pool, first, second = _pool()
+    session_id = pool.create_chat_session()
+
+    assert pool.session_account_id(session_id) == "first"
+
+    restarted_pool = AccountPool([("first", first), ("second", second)])  # type: ignore[list-item]
+    assert restarted_pool.restore_chat_session(session_id, "first") is True
+    assert list(restarted_pool.chat_completion(session_id, "continued"))[0]["content"] == "first"
+    assert first.chat_sessions == [session_id]
+
+
+def test_persisted_session_lease_rejects_missing_account() -> None:
+    pool, _, _ = _pool()
+
+    assert pool.restore_chat_session("old-session", "removed-account") is False
+
+
 def test_file_can_move_only_a_new_conversation_to_owning_account() -> None:
     pool, first, second = _pool()
     session_id = pool.create_chat_session()

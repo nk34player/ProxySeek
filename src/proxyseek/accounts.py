@@ -142,6 +142,33 @@ class AccountPool:
         logger.info("Created chat session on authorized account %s", account.account_id)
         return actual_session_id
 
+    def session_account_id(self, session_id: str) -> str | None:
+        """Return the account owning a session so sticky routing can be persisted."""
+        with self._lock:
+            lease = self._sessions.get(session_id)
+            return lease.account.account_id if lease is not None else None
+
+    def restore_chat_session(self, session_id: str, account_id: str) -> bool:
+        """Restore a persisted session lease without creating a new DeepSeek chat."""
+        with self._lock:
+            account = next(
+                (candidate for candidate in self._accounts if candidate.account_id == account_id),
+                None,
+            )
+            if account is None:
+                logger.warning(
+                    "Cannot restore chat session %s: account %s is unavailable",
+                    session_id,
+                    account_id,
+                )
+                return False
+            existing = self._sessions.get(session_id)
+            if existing is not None and existing.account != account:
+                logger.warning("Cannot restore chat session %s: conflicting account lease", session_id)
+                return False
+            self._sessions[session_id] = _SessionLease(account, session_id)
+            return True
+
     def upload_file(self, file_path: str) -> dict[str, Any]:
         account = self._select_account()
         record = account.api.upload_file(file_path)
@@ -206,4 +233,3 @@ class AccountPool:
             search_enabled=search_enabled,
             file_ids=file_ids,
         )
-

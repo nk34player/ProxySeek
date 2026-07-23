@@ -22,11 +22,8 @@ from proxyseek.client.transport import (
     Transport,
 )
 from proxyseek.exceptions import (
-    AccountSuspendedError,
     APIError,
-    AuthenticationError,
     NetworkError,
-    RateLimitError,
 )
 from proxyseek.pow.solver import DeepSeekPOW
 
@@ -236,26 +233,21 @@ class DeepSeekAPI:
             )
 
             if response.status_code != 200:
-                error_text = next(response.iter_lines(), b"").decode("utf-8", "ignore")
-                if response.status_code == 401:
-                    raise AuthenticationError("Invalid or expired authentication token")
-                if response.status_code == 403 or any(
-                    k in error_text.lower() for k in ("suspended", "banned", "deactivated")
-                ):
-                    raise AccountSuspendedError(
-                        "⚠️ DeepSeek Account Notice: The current account appears to be "
-                        "suspended or restricted (empty response received). Please log in "
-                        "with an active account using Option 4 in main.py."
-                    )
-                if response.status_code == 429:
-                    raise RateLimitError("API rate limit exceeded")
-                raise APIError(f"API request failed: {error_text}", response.status_code)
+                # A 403 can come from Cloudflare/WAF, stale cookies, or a
+                # malformed request.  It is not proof of account suspension;
+                # the shared classifier only uses explicit account-status
+                # wording from DeepSeek for that permanent classification.
+                error_line = next(response.iter_lines(), b"")
+                Transport.raise_for_status(response, error_line)
 
             state: dict[str, Any] = {}
             chunk_count = 0
+            first_line: bytes | None = None
             for line in response.iter_lines():
                 if not line:
                     continue
+                if first_line is None:
+                    first_line = line
                 for parsed in parse_sse_line(line, state):
                     if parsed:
                         chunk_count += 1
@@ -264,10 +256,11 @@ class DeepSeekAPI:
                             return
 
             if chunk_count == 0:
-                raise AccountSuspendedError(
-                    "⚠️ DeepSeek Account Notice: The current account appears to be "
-                    "suspended or restricted (empty response received). Please log in "
-                    "with an active account using Option 4 in main.py."
+                raise APIError(
+                    "DeepSeek returned an empty or unrecognized SSE stream; this does not "
+                    "indicate account suspension "
+                    f"({Transport.response_diagnostics(response, first_line)})",
+                    response.status_code,
                 )
 
         except requests.exceptions.RequestException as e:

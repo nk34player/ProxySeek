@@ -1,1 +1,1 @@
-"""OpenAI Responses API compatibility layer used by Codex."""
+"""OpenAI Responses and Chat Completions compatibility for Codex and OpenCode."""
