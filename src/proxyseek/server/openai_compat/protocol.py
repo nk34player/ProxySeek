@@ -608,6 +608,7 @@ def build_chat_completions_payload(
     output_tokens: int,
     tools: Any,
     *,
+    reasoning: str = "",
     id_factory: Callable[[str], str] = _default_id,
     now: Callable[[], int] = lambda: int(time.time()),
 ) -> dict[str, Any]:
@@ -631,6 +632,10 @@ def build_chat_completions_payload(
             ],
         }
         finish_reason = "tool_calls"
+    if reasoning:
+        # DeepSeek's OpenAI-compatible extension is understood by OpenCode's
+        # provider and renders as a collapsible reasoning/details section.
+        message["reasoning_content"] = reasoning
     return {
         "id": id_factory("chatcmpl_"),
         "object": "chat.completion",
@@ -640,6 +645,9 @@ def build_chat_completions_payload(
         "usage": {
             "prompt_tokens": input_tokens,
             "completion_tokens": output_tokens,
+            "completion_tokens_details": {
+                "reasoning_tokens": estimate_tokens(reasoning),
+            },
             "total_tokens": input_tokens + output_tokens,
         },
     }
@@ -657,6 +665,20 @@ def chat_completions_sse_chunks(response: dict[str, Any], include_usage: bool = 
     chunks: list[dict[str, Any]] = [
         {**common, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}
     ]
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        chunks.append(
+            {
+                **common,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"reasoning_content": reasoning},
+                        "finish_reason": None,
+                    }
+                ],
+            }
+        )
     if message.get("tool_calls"):
         call = message["tool_calls"][0]
         chunks.append(

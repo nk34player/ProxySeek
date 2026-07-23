@@ -72,6 +72,7 @@ ProxySeek includes one OpenAI-compatible server (`proxyseek.server.openai_compat
 - **Codex / VS Code** use the Responses API at `/v1/responses`.
 - **OpenCode** uses streaming Chat Completions at `/v1/chat/completions`.
 - Both clients use `/v1/models` and the same local model aliases.
+- OpenCode receives DeepSeek thinking in the standard `reasoning_content` field, including streaming responses, so its reasoning/details panel can display it separately from the final answer.
 - Stable client session IDs keep each Codex task or OpenCode conversation attached to the same DeepSeek chat, including after ProxySeek restarts. OpenCode Desktop's `X-Session-Id` and `x-session-affinity` headers are recognized automatically; ProxySeek hashes the identity before saving the persistent mapping, so the raw OpenCode session ID is never written to the state file.
 
 #### Auto-Installing Codex Profile

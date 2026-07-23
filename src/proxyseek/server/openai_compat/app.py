@@ -47,7 +47,8 @@ def _collect_reply(
     *,
     namespace: str = "response",
     request_headers: Mapping[str, str] | None = None,
-) -> str:
+    thinking_enabled: bool | None = None,
+) -> tuple[str, str]:
     # The namespace is part of the persisted key: Codex Responses sessions
     # use ``response`` while OpenCode Chat Completions sessions use
     # ``chat-completion``. They can therefore share chat_sessions.json without
@@ -62,17 +63,23 @@ def _collect_reply(
     raw_model = str(body.get("model", "gpt-5.5"))
     resolved_model = MODEL_ALIAS_MAP.get(raw_model, "deepseek-chat")
     text_parts: list[str] = []
+    thinking_parts: list[str] = []
+    expose_thinking = (
+        resolved_model == "deepseek-expert" if thinking_enabled is None else thinking_enabled
+    )
     for chunk in manager.send_message(
         session,
         prompt,
-        thinking_enabled=resolved_model == "deepseek-expert",
+        thinking_enabled=expose_thinking,
         search_enabled=requests_web_search(body.get("tools")),
     ):
         if chunk.get("type") == "text" and chunk.get("content"):
             text_parts.append(str(chunk["content"]))
+        elif chunk.get("type") == "thinking" and chunk.get("content"):
+            thinking_parts.append(str(chunk["content"]))
         if chunk.get("finish_reason") == "stop":
             break
-    return "".join(text_parts)
+    return "".join(text_parts), "".join(thinking_parts)
 
 
 def list_models() -> dict[str, Any]:
@@ -105,7 +112,7 @@ def create_response(
                 },
             )
         prompt = responses_planner_prompt(body, code_root=os.getcwd())
-        reply = _collect_reply(manager, prompt, body, request_headers=request_headers)
+        reply, _ = _collect_reply(manager, prompt, body, request_headers=request_headers)
         response, item = build_responses_payload(
             reply,
             raw_model,
@@ -165,19 +172,21 @@ def create_chat_completion(
                 },
             )
         prompt = chat_completions_planner_prompt(body, code_root=os.getcwd())
-        reply = _collect_reply(
+        reply, reasoning = _collect_reply(
             manager,
             prompt,
             body,
             namespace="chat-completion",
             request_headers=request_headers,
+            thinking_enabled=True,
         )
         response = build_chat_completions_payload(
             reply,
             raw_model,
             estimate_tokens(prompt),
-            estimate_tokens(reply),
+            estimate_tokens(reply) + estimate_tokens(reasoning),
             body.get("tools"),
+            reasoning=reasoning,
         )
         if body.get("stream") is True:
             stream_options = body.get("stream_options")
@@ -224,7 +233,7 @@ def compact_response(
 ):
     try:
         prompt = responses_compaction_prompt(body)
-        reply = _collect_reply(
+        reply, _ = _collect_reply(
             manager,
             prompt,
             {**body, "tools": []},

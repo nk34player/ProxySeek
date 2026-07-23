@@ -530,8 +530,8 @@ def _install_opencode_profile() -> tuple[Path, Path | None]:
             "apiKey": "local-proxyseek",
         },
         "models": {
-            "gpt-5.5": {"name": "DeepSeek Chat"},
-            "gpt-5.6-sol": {"name": "DeepSeek Expert"},
+            "gpt-5.5": {"name": "DeepSeek Chat", "reasoning": True},
+            "gpt-5.6-sol": {"name": "DeepSeek Expert", "reasoning": True},
         },
     }
     config["provider"] = providers

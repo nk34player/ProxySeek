@@ -28,9 +28,11 @@ from proxyseek.server.openai_compat.protocol import (
 
 
 class FakeManager:
-    def __init__(self, reply: str = "done") -> None:
+    def __init__(self, reply: str = "done", thinking: str = "") -> None:
         self.reply = reply
+        self.thinking = thinking
         self.prompts: list[str] = []
+        self.thinking_enabled_values: list[bool] = []
         self.created_sessions: list[object] = []
         self.conversation_sessions: dict[str, object] = {}
 
@@ -55,6 +57,9 @@ class FakeManager:
         file_ids: list[str] | None = None,
     ) -> Generator[dict[str, Any], None, None]:
         self.prompts.append(prompt)
+        self.thinking_enabled_values.append(thinking_enabled)
+        if self.thinking:
+            yield {"type": "thinking", "content": self.thinking, "finish_reason": None}
         yield {"type": "text", "content": self.reply, "finish_reason": "stop"}
 
 
@@ -140,6 +145,25 @@ def test_non_streaming_chat_completion_text_response() -> None:
     assert result["usage"]["total_tokens"] >= 2
 
 
+def test_non_streaming_chat_completion_exposes_deepseek_reasoning() -> None:
+    manager = FakeManager("final answer", thinking="Inspecting the repository...")
+
+    result = create_chat_completion(
+        {
+            "model": "gpt-5.5",
+            "messages": [{"role": "user", "content": "inspect"}],
+            "stream": False,
+        },
+        manager=manager,  # type: ignore[arg-type]
+    )
+
+    message = result["choices"][0]["message"]
+    assert message["reasoning_content"] == "Inspecting the repository..."
+    assert message["content"] == "final answer"
+    assert result["usage"]["completion_tokens_details"]["reasoning_tokens"] > 0
+    assert manager.thinking_enabled_values == [True]
+
+
 def test_non_streaming_chat_completion_returns_function_tool_call() -> None:
     manager = FakeManager('{"tool":"shell_command","arguments":{"command":"pwd"}}')
     result = create_chat_completion(
@@ -192,6 +216,34 @@ async def test_streaming_chat_completion_has_openai_chunks_and_done_marker() -> 
     assert any(payload["choices"][0]["delta"].get("content") == "hello" for payload in payloads)
     assert payloads[-1]["choices"][0]["finish_reason"] == "stop"
     assert text.endswith("data: [DONE]\n\n")
+
+
+@pytest.mark.asyncio
+async def test_streaming_chat_completion_exposes_reasoning_delta() -> None:
+    response = create_chat_completion(
+        {
+            "model": "gpt-5.5",
+            "messages": [{"role": "user", "content": "inspect"}],
+            "stream": True,
+        },
+        manager=FakeManager("done", thinking="Checking files..."),  # type: ignore[arg-type]
+    )
+    assert isinstance(response, StreamingResponse)
+    raw_chunks = [chunk async for chunk in response.body_iterator]
+    text = "".join(chunk.decode() if isinstance(chunk, bytes) else chunk for chunk in raw_chunks)
+    payloads = [
+        json.loads(line.removeprefix("data: "))
+        for line in text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+
+    reasoning_deltas = [
+        payload["choices"][0]["delta"].get("reasoning_content")
+        for payload in payloads
+        if payload.get("choices")
+    ]
+    assert "Checking files..." in reasoning_deltas
+    assert any(payload["choices"][0]["delta"].get("content") == "done" for payload in payloads)
 
 
 def test_chat_completions_reuse_and_isolate_opencode_sessions() -> None:
