@@ -52,7 +52,7 @@ COMMANDS = {
 
 MENU = (
     f"\n{BRIGHT_CYAN}{BOLD}===================================================={RESET}\n"
-    f"{BRIGHT_CYAN}{BOLD}  ProxySeek v1.0.0 — AI Proxy & Local Bridge Client {RESET}\n"
+    f"{BRIGHT_CYAN}{BOLD}  ProxySeek v1.1.0 — AI Proxy & Local Bridge Client {RESET}\n"
     f"{BRIGHT_CYAN}{BOLD}===================================================={RESET}\n\n"
     f"{BRIGHT_GREEN}{BOLD} 1.{RESET} {BOLD}Interactive Chat{RESET}           "
     f"{DIM}(Terminal CLI chat interface){RESET}\n"

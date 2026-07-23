@@ -290,7 +290,7 @@ def _server_environment() -> dict[str, str]:
 def _show_status() -> None:
     venv = _find_project_python()
 
-    print(f"\n{BRIGHT_CYAN}{BOLD}ProxySeek v1.0.0 Status{RESET}")
+    print(f"\n{BRIGHT_CYAN}{BOLD}ProxySeek v1.1.0 Status{RESET}")
     print(f"{BRIGHT_CYAN}----------------------------------------------------{RESET}")
     print(f"Project:       {ROOT}")
     print(f"Python:        {sys.executable}")

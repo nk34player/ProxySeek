@@ -256,7 +256,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="proxyseek OpenAI Compatibility Server",
         description="OpenAI Responses and Chat Completions translation layer for Codex and OpenCode",
-        version="1.0.0",
+        version="1.1.0",
     )
     def responses_route(
         body: dict[str, Any],
