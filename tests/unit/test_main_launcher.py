@@ -74,7 +74,7 @@ def test_install_opencode_profile_uses_home_fallback_and_creates_no_backup(
 
 
 def test_option_three_is_openai_compatible_and_client_selector_accepts_both(monkeypatch) -> None:
-    assert "OpenAI Compatible Response Server" in launcher.MENU
+    assert "OpenAI Compatible Server" in launcher.MENU
 
     monkeypatch.setattr("builtins.input", lambda _prompt: "1")
     assert launcher._choose_openai_client() == "codex"
