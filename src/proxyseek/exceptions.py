@@ -31,6 +31,10 @@ class CloudflareError(DeepSeekError):
     """Raised when Cloudflare blocks the request and a cookie refresh did not resolve it."""
 
 
+class AccountSuspendedError(DeepSeekError):
+    """Raised when the DeepSeek account has been suspended or banned."""
+
+
 class APIError(DeepSeekError):
     """Raised when DeepSeek's API returns an error response."""
 

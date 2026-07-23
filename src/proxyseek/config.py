@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     # and be volume-mounted in Docker. Old layout mounted ./dsk:/app/dsk for
     # the same reason; this replaces that with an explicit data directory.
     data_dir: Path = Field(default=Path("data"), validation_alias="DEEPSEEK_DATA_DIR")
+    accounts_dir: Path | None = Field(default=None, validation_alias="DEEPSEEK_ACCOUNTS_DIR")
 
     # --- Cloudflare bypass service (browser-driven cookie refresher) -------
     docker_mode: bool = Field(default=False, validation_alias="DOCKERMODE")
@@ -52,6 +53,20 @@ class Settings(BaseSettings):
     @property
     def cookies_path(self) -> Path:
         return self.data_dir / "cookies.json"
+
+    @property
+    def accounts_path(self) -> Path:
+        return self.accounts_dir if self.accounts_dir is not None else self.data_dir / "accounts"
+
+    @property
+    def chat_sessions_path(self) -> Path:
+        """Restart-safe client conversation to DeepSeek chat assignments."""
+        return self.data_dir / "chat_sessions.json"
+
+    @property
+    def legacy_codex_sessions_path(self) -> Path:
+        """Previous state filename retained for one-time migration."""
+        return self.data_dir / "codex_sessions.json"
 
 
 @lru_cache

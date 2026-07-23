@@ -9,6 +9,79 @@ import tomllib
 import main as launcher
 
 
+def test_install_opencode_profile_preserves_unrelated_config_and_is_idempotent(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config_home = tmp_path / "config"
+    config_dir = config_home / "opencode"
+    config_dir.mkdir(parents=True)
+    config_path = config_dir / "opencode.json"
+    original = {
+        "$schema": "https://opencode.ai/config.json",
+        "model": "existing/model",
+        "plugin": ["keep-plugin"],
+        "provider": {
+            "existing": {"npm": "@ai-sdk/openai", "models": {"keep": {"name": "Keep"}}},
+            "proxyseek": {"name": "stale"},
+        },
+        "agent": {"reviewer": {"model": "existing/keep"}},
+    }
+    config_path.write_text(json.dumps(original, indent=2) + "\n", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+
+    first_path, first_backup = launcher._install_opencode_profile()
+    first_text = config_path.read_text(encoding="utf-8")
+    first_backups = list(config_dir.glob("opencode.json.proxyseek.backup-*"))
+    second_path, second_backup = launcher._install_opencode_profile()
+    second_text = config_path.read_text(encoding="utf-8")
+    second_backups = list(config_dir.glob("opencode.json.proxyseek.backup-*"))
+
+    assert first_path == second_path == config_path.resolve()
+    assert first_backup is not None
+    assert second_backup is None
+    assert first_text == second_text
+    assert first_backups == second_backups == [first_backup]
+    assert json.loads(first_backup.read_text(encoding="utf-8")) == original
+
+    configured = json.loads(first_text)
+    assert configured["model"] == "proxyseek/gpt-5.5"
+    assert configured["plugin"] == ["keep-plugin"]
+    assert configured["agent"] == original["agent"]
+    assert configured["provider"]["existing"] == original["provider"]["existing"]
+    provider = configured["provider"]["proxyseek"]
+    assert provider["npm"] == "@ai-sdk/openai-compatible"
+    assert provider["name"] == "ProxySeek Local"
+    assert provider["options"] == {
+        "baseURL": "http://127.0.0.1:8000/v1",
+        "apiKey": "local-proxyseek",
+    }
+    assert set(provider["models"]) == {"gpt-5.5", "gpt-5.6-sol"}
+
+
+def test_install_opencode_profile_uses_home_fallback_and_creates_no_backup(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    config_path, backup_path = launcher._install_opencode_profile()
+
+    assert config_path == (tmp_path / ".config" / "opencode" / "opencode.json").resolve()
+    assert backup_path is None
+    assert json.loads(config_path.read_text(encoding="utf-8"))["model"] == "proxyseek/gpt-5.5"
+
+
+def test_option_three_is_openai_compatible_and_client_selector_accepts_both(monkeypatch) -> None:
+    assert "OpenAI Compatible Server" in launcher.MENU
+
+    monkeypatch.setattr("builtins.input", lambda _prompt: "1")
+    assert launcher._choose_openai_client() == "codex"
+    monkeypatch.setattr("builtins.input", lambda _prompt: "2")
+    assert launcher._choose_openai_client() == "opencode"
+
+
 def test_install_codex_profile_activates_standard_config_and_is_idempotent(
     tmp_path: Path,
     monkeypatch,
@@ -119,7 +192,7 @@ def test_install_codex_profile_creates_new_config_without_backup(
         launcher.CODEX_PROFILE_LABEL,
     ],
 )
-def test_install_rejects_incomplete_managed_markers_without_changes(
+def test_install_repairs_incomplete_managed_markers(
     tmp_path: Path,
     monkeypatch,
     label: str,
@@ -131,11 +204,20 @@ def test_install_rejects_incomplete_managed_markers_without_changes(
     config_path.write_text(original, encoding="utf-8")
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    with pytest.raises(ValueError, match="incomplete"):
-        launcher._install_codex_profile()
+    _, _, _, backup_path = launcher._install_codex_profile()
 
-    assert config_path.read_text(encoding="utf-8") == original
-    assert not list(codex_home.glob("config.toml.deepseek-local.backup-*"))
+    repaired = config_path.read_text(encoding="utf-8")
+    parsed = tomllib.loads(repaired)
+    assert parsed["model"] == "gpt-5.5"
+    assert parsed["model_provider"] == "deepseek-local"
+    assert repaired.count(f"# BEGIN {launcher.CODEX_ROOT_LABEL}") == 1
+    assert repaired.count(f"# END {launcher.CODEX_ROOT_LABEL}") == 1
+    assert repaired.count(f"# BEGIN {launcher.CODEX_PROVIDER_LABEL}") == 1
+    assert repaired.count(f"# END {launcher.CODEX_PROVIDER_LABEL}") == 1
+    assert f"# BEGIN {launcher.CODEX_PROFILE_LABEL}" not in repaired
+    assert f"# END {launcher.CODEX_PROFILE_LABEL}" not in repaired
+    assert backup_path is not None
+    assert backup_path.read_text(encoding="utf-8") == original
 
 
 def test_remove_toml_table_preserves_following_tables() -> None:

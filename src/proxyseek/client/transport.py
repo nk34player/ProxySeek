@@ -10,6 +10,7 @@ the responsibilities are separated.
 
 import json
 import logging
+import re
 import subprocess
 import sys
 import threading
@@ -22,6 +23,7 @@ from typing import Any
 from curl_cffi import requests
 
 from proxyseek.exceptions import (
+    AccountSuspendedError,
     APIError,
     AuthenticationError,
     CloudflareError,
@@ -30,6 +32,26 @@ from proxyseek.exceptions import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SUSPENSION_PHRASES = (
+    "account suspended",
+    "account has been suspended",
+    "account is suspended",
+    "account banned",
+    "account has been banned",
+    "account is banned",
+    "account deactivated",
+    "account is deactivated",
+    "account disabled",
+    "account is disabled",
+    "account locked",
+    "account is locked",
+)
+_SENSITIVE_VALUE_RE = re.compile(
+    r"(?i)((?:authorization|cookie|set-cookie|access_token|refresh_token|token|password)"
+    r"[\"']?\s*[:=]\s*[\"']?)[^\"'\s,;}]+"
+)
+_BEARER_VALUE_RE = re.compile(r"(?i)(bearer\s+)[^\s,;]+")
 
 BASE_URL = "https://chat.deepseek.com/api/v0"
 
@@ -107,7 +129,18 @@ class Transport:
         try:
             with open(self.cookies_path, encoding="utf-8") as f:
                 cookie_data = json.load(f)
+            if cookie_data.get("suspended") is True:
+                reason = (
+                    cookie_data.get("suspension_reason")
+                    or "Account suspended due to user policy violation"
+                )
+                raise AccountSuspendedError(
+                    f"⚠️ DeepSeek Account Notice: The logged-in account is suspended ({reason}). "
+                    "Please log in with an active account using Option 4 in main.py."
+                )
             return cookie_data.get("cookies", {})
+        except AccountSuspendedError:
+            raise
         except (FileNotFoundError, json.JSONDecodeError) as e:
             logger.warning("Could not load cookies from %s: %s", self.cookies_path, e)
             return {}
@@ -142,7 +175,13 @@ class Transport:
         """
         try:
             subprocess.run(
-                [sys.executable, "-m", "proxyseek.cloudflare.cookie_refresher"],
+                [
+                    sys.executable,
+                    "-m",
+                    "proxyseek.cloudflare.cookie_refresher",
+                    "--cookies-path",
+                    str(self.cookies_path),
+                ],
                 check=True,
                 timeout=90,
                 capture_output=True,
@@ -246,7 +285,7 @@ class Transport:
                     raise NetworkError(f"Network error occurred: {e}") from e
                 time.sleep(1)
                 continue
-            except (AuthenticationError, RateLimitError, APIError, CloudflareError):
+            except (AuthenticationError, RateLimitError, AccountSuspendedError, APIError, CloudflareError):
                 # Already a typed, actionable error - propagate as-is
                 # instead of falling through to the generic failure below.
                 raise
@@ -259,15 +298,78 @@ class Transport:
         raise CloudflareError("Failed to bypass Cloudflare protection after multiple attempts")
 
     @staticmethod
-    def raise_for_status(response: Any) -> None:
+    def response_diagnostics(response: Any, first_line: str | bytes | None = None) -> str:
+        """Return useful response metadata without exposing credentials.
+
+        DeepSeek and its edge providers use several request-id header names,
+        so inspect a small allowlist.  Only a sanitized, bounded first line is
+        included; cookies, authorization values, passwords, and tokens are
+        redacted if an upstream error happens to echo them.
+        """
+        headers = getattr(response, "headers", {}) or {}
+        lowered_headers = {str(key).lower(): str(value) for key, value in headers.items()}
+        content_type = lowered_headers.get("content-type", "unknown")
+        request_id = next(
+            (
+                lowered_headers[key]
+                for key in ("x-request-id", "x-ds-request-id", "cf-ray", "traceparent")
+                if lowered_headers.get(key)
+            ),
+            "unknown",
+        )
+
+        if first_line is None:
+            body = str(getattr(response, "text", "") or "")
+            preview = body.splitlines()[0] if body else ""
+        elif isinstance(first_line, bytes):
+            preview = first_line.decode("utf-8", "replace")
+        else:
+            preview = str(first_line)
+
+        preview = " ".join(preview.split())[:300]
+        preview = _BEARER_VALUE_RE.sub(r"\1[REDACTED]", preview)
+        preview = _SENSITIVE_VALUE_RE.sub(r"\1[REDACTED]", preview)
+        if not preview:
+            preview = "<empty>"
+
+        return (
+            f"status={getattr(response, 'status_code', 'unknown')}, "
+            f"content_type={content_type}, request_id={request_id}, first_line={preview!r}"
+        )
+
+    @staticmethod
+    def explicitly_indicates_suspension(
+        response: Any, first_line: str | bytes | None = None
+    ) -> bool:
+        body = str(getattr(response, "text", "") or "")
+        if isinstance(first_line, bytes):
+            body = f"{body}\n{first_line.decode('utf-8', 'replace')}"
+        elif first_line:
+            body = f"{body}\n{first_line}"
+        body = body.lower()
+        return any(phrase in body for phrase in _SUSPENSION_PHRASES)
+
+    @staticmethod
+    def raise_for_status(response: Any, first_line: str | bytes | None = None) -> None:
         if response.status_code == 401:
             raise AuthenticationError("Invalid or expired authentication token")
+        if Transport.explicitly_indicates_suspension(response, first_line):
+            raise AccountSuspendedError(
+                "DeepSeek explicitly reported that the account is suspended or banned "
+                f"({Transport.response_diagnostics(response, first_line)})"
+            )
         if response.status_code == 429:
             raise RateLimitError("API rate limit exceeded")
         if response.status_code >= 500:
-            raise APIError(f"Server error occurred: {response.text}", response.status_code)
+            raise APIError(
+                f"DeepSeek server error ({Transport.response_diagnostics(response, first_line)})",
+                response.status_code,
+            )
         if response.status_code != 200:
-            raise APIError(f"API request failed: {response.text}", response.status_code)
+            raise APIError(
+                f"DeepSeek API request failed ({Transport.response_diagnostics(response, first_line)})",
+                response.status_code,
+            )
 
     @staticmethod
     def parse_json(response: Any) -> Any:
@@ -275,5 +377,6 @@ class Transport:
             return response.json()
         except json.JSONDecodeError as e:
             raise APIError(
-                f"Invalid JSON response from server (status {response.status_code}): {response.text[:500]!r}"
+                f"Invalid JSON response from server ({Transport.response_diagnostics(response)})",
+                response.status_code,
             ) from e

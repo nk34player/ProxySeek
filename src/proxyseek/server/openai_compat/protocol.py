@@ -1,12 +1,13 @@
-"""Translation between Codex's Responses API and DeepSeek web chat text."""
+"""Translate OpenAI Responses and Chat Completions into DeepSeek web chat text."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 CODEX_SUMMARY_PREFIX = (
@@ -127,7 +128,7 @@ def _instruction_text(value: Any) -> str:
     return ""
 
 
-def operator_context(value: Any, code_root: str = ".") -> str:
+def operator_working_directory(value: Any, code_root: str = ".") -> str:
     instructions = _instruction_text(value)
     cwd = code_root
     patterns = (
@@ -145,6 +146,11 @@ def operator_context(value: Any, code_root: str = ".") -> str:
         if candidate.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", candidate):
             cwd = candidate
             break
+    return cwd
+
+
+def operator_context(value: Any, code_root: str = ".") -> str:
+    cwd = operator_working_directory(value, code_root)
     return f"The local operator's current working directory is {cwd}."
 
 
@@ -159,6 +165,93 @@ def _normalized_input(body: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _conversation(body: dict[str, Any]) -> str:
     return "\n\n".join(filter(None, (response_message_text(item) for item in _normalized_input(body))))
+
+
+def codex_conversation_key(
+    body: dict[str, Any],
+    code_root: str = ".",
+    request_headers: Mapping[str, str] | None = None,
+) -> str | None:
+    """Derive a stable, opaque key for one Codex or OpenCode conversation.
+
+    Prefer explicit conversation/thread identifiers when the client sends one.
+    Codex supplies a task identity through its Responses request while OpenCode
+    Desktop supplies its persistent session through X-Session-Id and
+    x-session-affinity. Older clients can omit those fields, so the fallback
+    combines the workspace path with the first user message. Only a hash is
+    retained by the session manager; raw IDs, paths, and message text are not
+    stored as dictionary keys or written to logs.
+    """
+    conversation = body.get("conversation")
+    if isinstance(conversation, str) and conversation:
+        identity = f"conversation:{conversation}"
+    elif isinstance(conversation, dict) and isinstance(conversation.get("id"), str):
+        identity = f"conversation:{conversation['id']}"
+    else:
+        identity = ""
+
+    # Codex and OpenCode send stable task/session identifiers in request
+    # headers. Unlike prompt_cache_key and the current input list, these
+    # survive a local server restart. Accept the common spelling variants used
+    # by both clients and proxies, but never retain the raw value: only the
+    # final SHA-256 digest below is persisted.
+    if not identity and request_headers:
+        normalized_headers = {
+            str(name).lower().replace("-", "_"): str(value).strip()
+            for name, value in request_headers.items()
+        }
+        for field in (
+            "x_session_id",
+            "x_session_affinity",
+            "x_opencode_session",
+            "x_codex_thread_id",
+            "x_codex_conversation_id",
+            "session_id",
+            "conversation_id",
+        ):
+            value = normalized_headers.get(field)
+            if value:
+                identity = f"request_header.{field}:{value}"
+                break
+
+    metadata = body.get("client_metadata")
+    if not identity and isinstance(metadata, dict):
+        for field in ("conversation_id", "thread_id", "task_id", "session_id"):
+            value = metadata.get(field)
+            if isinstance(value, str) and value:
+                identity = f"client_metadata.{field}:{value}"
+                break
+
+    if not identity:
+        prompt_cache_key = body.get("prompt_cache_key")
+        if isinstance(prompt_cache_key, str) and prompt_cache_key:
+            identity = f"prompt_cache_key:{prompt_cache_key}"
+
+    if not identity:
+        first_user_message = ""
+        for item in _normalized_input(body):
+            if item.get("type", "message") != "message" or item.get("role") != "user":
+                continue
+            first_user_message = response_text_content(item.get("content", "")).strip()
+            if first_user_message:
+                break
+        if first_user_message:
+            cwd = operator_working_directory(body.get("instructions"), code_root)
+            identity = json.dumps(
+                {"cwd": cwd, "first_user_message": first_user_message},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+
+    if not identity and isinstance(metadata, dict):
+        turn_id = metadata.get("turn_id")
+        if isinstance(turn_id, str) and turn_id:
+            identity = f"client_metadata.turn_id:{turn_id}"
+
+    if not identity:
+        return None
+    return "codex_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def responses_planner_prompt(body: dict[str, Any], code_root: str = ".") -> str:
@@ -200,6 +293,78 @@ The final answer must conform exactly to this requested structured-output format
         "Conversation:\n"
         f"{_conversation(body)}"
     )
+
+
+def normalize_chat_completion_tools(tools: Any) -> list[dict[str, Any]]:
+    """Convert OpenAI Chat Completions tool declarations to planner tools."""
+    normalized: list[dict[str, Any]] = []
+    for tool in tools if isinstance(tools, list) else []:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            continue
+        function = tool.get("function")
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+            continue
+        normalized.append(
+            {
+                "type": "function",
+                "name": function["name"],
+                "description": str(function.get("description", "")),
+                "parameters": function.get("parameters", {"type": "object"}),
+            }
+        )
+    return normalized
+
+
+def _chat_completion_input(messages: Any) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role", "user"))
+        if role == "tool":
+            converted.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id"),
+                    "output": response_text_content(message.get("content", "")),
+                }
+            )
+            continue
+
+        converted.append(
+            {
+                "type": "message",
+                "role": role,
+                "content": response_text_content(message.get("content", "")),
+            }
+        )
+        for tool_call in message.get("tool_calls", []) if isinstance(message.get("tool_calls"), list) else []:
+            if not isinstance(tool_call, dict):
+                continue
+            function = tool_call.get("function")
+            if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+                continue
+            converted.append(
+                {
+                    "type": "function_call",
+                    "call_id": tool_call.get("id"),
+                    "name": function["name"],
+                    "arguments": function.get("arguments", "{}"),
+                }
+            )
+    return converted
+
+
+def chat_completions_planner_prompt(body: dict[str, Any], code_root: str = ".") -> str:
+    """Translate OpenCode/OpenAI chat messages into the existing planner prompt."""
+    translated = {
+        "model": body.get("model"),
+        "instructions": body.get("instructions", ""),
+        "input": _chat_completion_input(body.get("messages")),
+        "tools": normalize_chat_completion_tools(body.get("tools")),
+    }
+    prompt = responses_planner_prompt(translated, code_root=code_root)
+    return prompt.replace("Codex runtime operator", "OpenAI-compatible runtime operator", 1)
 
 
 def responses_compaction_prompt(body: dict[str, Any]) -> str:
@@ -434,6 +599,131 @@ def build_responses_payload(
         "end_turn": end_turn,
     }
     return response, item
+
+
+def build_chat_completions_payload(
+    text: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    tools: Any,
+    *,
+    reasoning: str = "",
+    id_factory: Callable[[str], str] = _default_id,
+    now: Callable[[], int] = lambda: int(time.time()),
+) -> dict[str, Any]:
+    normalized_tools = normalize_chat_completion_tools(tools)
+    call = extract_response_tool_call(text, normalized_tools)
+    message: dict[str, Any] = {"role": "assistant", "content": text}
+    finish_reason = "stop"
+    if call:
+        message = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": id_factory("call_"),
+                    "type": "function",
+                    "function": {
+                        "name": call["name"],
+                        "arguments": call["arguments"],
+                    },
+                }
+            ],
+        }
+        finish_reason = "tool_calls"
+    if reasoning:
+        # DeepSeek's OpenAI-compatible extension is understood by OpenCode's
+        # provider and renders as a collapsible reasoning/details section.
+        message["reasoning_content"] = reasoning
+    return {
+        "id": id_factory("chatcmpl_"),
+        "object": "chat.completion",
+        "created": now(),
+        "model": model,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "completion_tokens_details": {
+                "reasoning_tokens": estimate_tokens(reasoning),
+            },
+            "total_tokens": input_tokens + output_tokens,
+        },
+    }
+
+
+def chat_completions_sse_chunks(response: dict[str, Any], include_usage: bool = False) -> list[str]:
+    choice = response["choices"][0]
+    message = choice["message"]
+    common = {
+        "id": response["id"],
+        "object": "chat.completion.chunk",
+        "created": response["created"],
+        "model": response["model"],
+    }
+    chunks: list[dict[str, Any]] = [
+        {**common, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}
+    ]
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        chunks.append(
+            {
+                **common,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"reasoning_content": reasoning},
+                        "finish_reason": None,
+                    }
+                ],
+            }
+        )
+    if message.get("tool_calls"):
+        call = message["tool_calls"][0]
+        chunks.append(
+            {
+                **common,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": call["id"],
+                                    "type": "function",
+                                    "function": call["function"],
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            }
+        )
+    elif message.get("content") is not None:
+        chunks.append(
+            {
+                **common,
+                "choices": [
+                    {"index": 0, "delta": {"content": message["content"]}, "finish_reason": None}
+                ],
+            }
+        )
+    chunks.append(
+        {
+            **common,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}],
+        }
+    )
+    if include_usage:
+        chunks.append({**common, "choices": [], "usage": response["usage"]})
+    serialized = [
+        f"data: {json.dumps(chunk, ensure_ascii=False, separators=(',', ':'))}\n\n" for chunk in chunks
+    ]
+    serialized.append("data: [DONE]\n\n")
+    return serialized
 
 
 def responses_sse_chunks(response: dict[str, Any], item: dict[str, Any]) -> list[str]:

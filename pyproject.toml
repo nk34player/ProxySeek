@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proxyseek"
-version = "1.0.0"
+version = "1.1.0"
 description = "Unofficial DeepSeek chat client + HTTP server with Cloudflare bypass support"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,7 +28,7 @@ dependencies = [
     "pydantic-settings==2.7.1",
     "python-multipart==0.0.32",
     "PyVirtualDisplay==3.0",
-    "requests==2.34.2",
+    "requests[socks]==2.34.2",
 ]
 
 [project.optional-dependencies]
@@ -46,6 +46,7 @@ dev = [
 [project.scripts]
 proxyseek-server = "proxyseek.server.app:main"
 proxyseek-codex-server = "proxyseek.server.openai_compat.app:main"
+proxyseek-openai-server = "proxyseek.server.openai_compat.app:main"
 proxyseek-chat = "proxyseek.cli.chat:main"
 proxyseek-bypass-server = "proxyseek.cloudflare.bypass_server:main"
 proxyseek-refresh-cookies = "proxyseek.cloudflare.cookie_refresher:main"
